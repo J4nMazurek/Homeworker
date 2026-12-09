@@ -1,6 +1,6 @@
 const SCOPE = new URL(self.registration.scope);
 const PREFIX = 'homeworker-shell:' + SCOPE.pathname + ':';
-const CACHE = PREFIX + '2';
+const CACHE = PREFIX + '3';
 const FILES = [
   'index.html', 'styles.css', 'config.js', 'model.js', 'data.js', 'views.js', 'app.js', 'editor.js', 'panels.js',
   'manifest.webmanifest', 'favicon.svg', 'icon-192.png', 'icon-512.png',

@@ -1,13 +1,13 @@
-import {SUBJECTS, dateMatches, dateStamp, editRole, id, isoId, matchesEntry, monday, monthGrid, moveMonth, normalizeEntry,
+import {SUBJECTS, canComplete, dateMatches, dateStamp, id, isoId, matchesEntry, monday, monthGrid, moveMonth, normalizeEntry,
   shift, today, validDay} from './model.js';
-import {DEMO_BOARD, DemoRepository, SharedRepository, deployment, explain, legacyRead, store} from './data.js';
+import {DemoRepository, SharedRepository, browserVoter, deployment, explain, legacyRead, store} from './data.js';
 import {Editor, draftKey} from './editor.js';
-import {Panels, inviteToken} from './panels.js';
-import {VIEWS, button, esc, filters, heading, icon, nav, results, routeLink, scopeMatches} from './views.js';
+import {Panels} from './panels.js';
+import {VIEWS, button, commentList, esc, filters, heading, icon, nav, results, routeLink, scopeMatches} from './views.js';
 
 const $ = (name) => document.getElementById(name);
 const emptyFilter = () => ({q:'',subject:'',kind:'',certainty:'',from:'',to:'',hideDone:false,scope:'all'});
-const defaults = {theme:legacyRead('hw-theme','system'), compact:false, alarm:0, notify:false, recent:[], favorites:[]};
+const defaults = {opaque:false, compact:false, alarm:0, notify:false, recent:[], favorites:[]};
 const config = deployment();
 const shared = config ? new SharedRepository(config) : null;
 const demo = new DemoRepository();
@@ -15,24 +15,21 @@ const memories = new Map();
 const snapshots = new Map();
 const htmlCache = new WeakMap();
 const state = {
-  prefs:{...defaults}, board:null, boards:[], repo:null, user:'', route:{view:'home'}, filter:emptyFilter(),
-  filterOpen:false, rows:[], fetchedRows:[], changes:[], schedule:[], done:new Set(), expanded:new Set(),
+  prefs:{...defaults}, board:null, repo:new URLSearchParams(location.search).get('demo') === '1' ? demo : shared || demo, route:{view:'home'}, filter:emptyFilter(),
+  filterOpen:false, rows:[], fetchedRows:[], changes:[], done:new Set(), voting:new Set(), thread:null,
   jobs:[], loaded:false, more:false, error:'', offline:false, lastSync:null, waiting:false, draftAvailable:false,
   allSubjects:false, subjectQuery:'', clock:today(), entry:null, fetchedEntry:null, routeLoadedAt:null,
 };
 const PAGE_SIZE = 45;
 let sequence = 0;
-let switching = 0;
 let searchTimer;
 let toastTimer;
 let installEvent;
 let updating = false;
 let lastStatus = '';
-const themeQuery = matchMedia('(prefers-color-scheme: dark)');
+const commentDrafts = new Map();
 
-const scope = () => state.board ? (state.repo.demo ? 'local:demo' : state.repo.namespace + ':' + state.user + ':' + state.board.id) : '';
-const boardListKey = () => shared?.namespace + ':boards:' + state.user;
-const newContext = () => Boolean(state.board) && editRole(state.board.role);
+const scope = () => state.board ? (state.repo.demo ? 'local:demo' : state.repo.namespace + ':open:' + state.board.id) : '';
 const goType = (route) => route.view + (route.view === 'subject' ? ':' + route.subject : '');
 const knownRoute = (name) => Object.hasOwn(VIEWS, name) ? name : 'home';
 const validId = (value) => isoId(value) || /^demo-\d+$/.test(value ?? '');
@@ -45,15 +42,14 @@ const rememberView = () => {
 
 function routeFromLocation() {
   const url = new URL(location.href);
-  const value = url.searchParams.get('board');
   const subject = url.searchParams.get('subject');
   const date = url.searchParams.get('date');
   const entry = url.searchParams.get('entry');
   const view = knownRoute(url.searchParams.get('view'));
   return {
-    board:url.searchParams.get('demo') === '1' ? 'demo' : isoId(value) ? value : null,
     view:view === 'entry' && !validId(entry) || view === 'subject' && !SUBJECTS.includes(subject) ? 'home' : view,
     id:validId(entry) && view === 'entry' ? entry : undefined,
+    reply:view === 'entry' && url.searchParams.get('comments') === '1',
     subject:SUBJECTS.includes(subject) && view === 'subject' ? subject : undefined,
     date:['calendar','agenda'].includes(view) && validDay(date) ? date : undefined,
     tab:view === 'archive' && url.searchParams.get('tab') === 'deleted' ? 'deleted' : undefined,
@@ -63,9 +59,12 @@ function routeFromLocation() {
 function safeRoute(route) {
   const view = knownRoute(route.view);
   const result = {view};
-  if (view === 'entry' && validId(route.id)) result.id = route.id;
+  if (view === 'entry' && validId(route.id) && (state.repo.demo || isoId(route.id))) {
+    result.id = route.id;
+    if (route.reply) result.reply = true;
+  }
   if (view === 'subject' && SUBJECTS.includes(route.subject)) result.subject = route.subject;
-  if (view === 'archive' && route.tab === 'deleted' && editRole(state.board?.role)) result.tab = 'deleted';
+  if (view === 'archive' && route.tab === 'deleted') result.tab = 'deleted';
   if (view === 'calendar' || view === 'agenda') result.date = validDay(route.date) ? route.date : today();
   if (view === 'entry' && !result.id || view === 'subject' && !result.subject) return {view:'home'};
   return result;
@@ -122,7 +121,7 @@ function renderStatus() {
   }
   if (state.jobs.length) messages.push(button('Do wysłania (' + state.jobs.length + ')',
     {action:'outbox',style:'text-button',glyph:'clock',key:'outbox-status'}));
-  if (state.draftAvailable && newContext()) messages.push(button('Wróć do szkicu',
+  if (state.draftAvailable && state.board) messages.push(button('Wróć do szkicu',
     {action:'add',style:'text-button',glyph:'edit',key:'draft-status-link'}));
   if (state.error || state.offline || state.waiting) messages.push(button('Odśwież',
     {action:'reload',style:'text-button',glyph:'refresh',key:'reload-status'}));
@@ -142,21 +141,15 @@ function renderStatus() {
 function draw(frame = true) {
   if (frame) {
     const layout = nav(state);
-    replaceHTML($('rail-nav'),layout.desktop);
+    replaceHTML($('desktop-nav'),layout.desktop);
     replaceHTML($('mobile-nav'),layout.mobile);
-    const name = state.board?.name || 'Wybierz klasę';
-    for (const target of ['class-mobile-name','class-desktop-name']) $(target).textContent = name;
-    $('class-initial').textContent = name.slice(0,1).toLocaleUpperCase('pl');
-    $('class-desktop-role').textContent = state.repo?.demo ? 'Wersja demonstracyjna' :
-      (state.board ? state.board.role === 'viewer' ? 'Klasa · odczyt' : 'Klasa prywatna' : 'Twoje tablice');
-    $('topbar-context').textContent = state.repo?.demo ? 'Demo · zapis na tym urządzeniu' :
-      (state.board ? 'Wspólny plan klasy' : 'Homeworker');
-    document.querySelector('.desktop-add').hidden = !newContext();
+    document.querySelector('.desktop-add').disabled = !state.board;
     replaceHTML($('page-header'),heading(state));
     replaceHTML($('filters'),state.board ? filters(state) : '');
   }
   renderStatus();
   replaceHTML($('results'),results(state),true);
+  drawDiscussion();
 }
 
 function say(text, label = '', action) {
@@ -193,7 +186,7 @@ function readPlan() {
     return {view:'calendar',...common,from:start,to:shift(start,6),limit:110};
   }
   if (route.view === 'subjects') return {view:'active',...common};
-  if (['entry','changes','schedule'].includes(route.view)) return null;
+  if (['entry','changes'].includes(route.view)) return null;
   const view = route.view === 'archive' ? route.tab || 'archive' : ['subject','search'].includes(route.view) ? 'search' : 'active';
   return {view,...common, subject:route.subject || filter.subject, kind:filter.kind, certainty:filter.certainty,
     from:filter.from || filter.to, to:filter.to, q:route.view === 'search' ? filter.q : '',
@@ -224,7 +217,6 @@ function applyPayload(payload, append = false) {
     state.fetchedRows = append ? [...new Map([...state.fetchedRows,...rows].map((row) => [row.id,row])).values()] : rows;
   }
   if (payload.changes) state.changes = append ? [...state.changes,...payload.changes] : payload.changes;
-  if (payload.schedule) state.schedule = payload.schedule;
   state.more = payload.more || false;
   state.dateMore = Boolean(state.more && ['calendar','agenda'].includes(state.route.view));
   state.loaded = true;
@@ -283,7 +275,6 @@ async function loadView({more=false,cold=false} = {}) {
   try {
     let payload;
     if (route.view === 'entry') payload = {entry:await repo.entry(board.id,route.id)};
-    else if (route.view === 'schedule') payload = {schedule:await repo.schedule(board.id)};
     else if (route.view === 'changes') {
       const changes = await repo.changes(board.id,more ? state.changes.at(-1)?.id : null);
       payload = {changes,more:changes.length === 30};
@@ -308,14 +299,11 @@ async function loadView({more=false,cold=false} = {}) {
       store.put(k,value).catch(() => {});
     }
     draw();
+    if (route.view === 'entry') loadComments();
     maybeRemind();
   } catch (error) {
     await firstPaint;
     if (!latest()) return;
-    if (error.code === 'HW_ACCESS' || error.code === 'HW_SESSION') {
-      await forgetAccess(classScope,board.id,explain(error));
-      return;
-    }
     state.offline = Boolean(error.transient || !navigator.onLine);
     state.error = state.offline ? '' : explain(error);
     if (state.entry?.pending) state.loaded = true;
@@ -330,71 +318,33 @@ async function loadView({more=false,cold=false} = {}) {
     if (latest()) {
       if (!state.loaded && !state.error) state.error = 'Nie zapisano jeszcze tego widoku na tym urządzeniu.';
       draw();
+      if (route.view === 'entry') loadComments();
     }
   }
 }
 
 async function refresh(force = false) {
   const {board,repo} = state;
-  if (!board || !repo || updating || (!force && (editor.openNow || panels.openNow || document.hidden))) return;
+  if (updating || (!force && (editor.openNow || panels.openNow || document.hidden))) return;
+  if (!board) { if (force || state.offline) await openBoard(); return; }
   updating = true;
-  const classScope = scope();
   try {
-    const metadata = await repo.info(board.id);
-    if (classScope !== scope()) return;
-    const changed = metadata.revision !== state.board.revision || state.clock !== today();
+    const metadata = await repo.info();
+    if (metadata.id !== board.id) { await activate(metadata); return; }
+    const changed = metadata.revision !== board.revision || state.clock !== today();
     const comeback = state.offline || Boolean(state.error);
     state.clock = today();
-    updateBoard(metadata,false);
-    if (!force && !comeback && (changed || state.waiting) && $('results').contains(document.activeElement) &&
-      document.activeElement !== $('main')) {
+    state.board = metadata;
+    if (!force && !comeback && (changed || state.waiting) && $('results').contains(document.activeElement)) {
       state.waiting = true;
       renderStatus();
-    } else if (force || changed || comeback || state.waiting) {
-      await Promise.all([loadView(),loadSchedule(classScope)]);
-    }
+    } else if (force || changed || comeback || state.waiting) await loadView();
   } catch (error) {
-    if (classScope !== scope()) return;
-    if (error.code === 'HW_ACCESS' || error.code === 'HW_SESSION') await forgetAccess(classScope,board.id,explain(error));
-    else {
-      state.offline = Boolean(error.transient || !navigator.onLine);
-      if (!state.offline) state.error = explain(error);
-      renderStatus();
-    }
+    state.offline = Boolean(error.transient || !navigator.onLine);
+    state.error = state.offline ? '' : explain(error);
+    renderStatus();
   } finally { updating = false; }
-  if (classScope === scope()) editor.sync();
-}
-
-async function loadSchedule(classScope) {
-  const {repo,board} = state;
-  if (!board || !repo) return;
-  const key = classScope + ':cache:schedule';
-  try {
-    const rows = await repo.schedule(board.id);
-    if (scope() === classScope) state.schedule = rows;
-    if (!repo.demo) store.put(key,{at:Date.now(),payload:{schedule:rows}}).catch(() => {});
-  } catch {
-    const saved = await store.get(key).catch(() => null);
-    if (saved && classScope === scope()) state.schedule = saved.payload.schedule;
-  }
-}
-
-async function forgetAccess(classScope, boardId, message) {
-  state.boards = state.boards.filter((board) => board.id !== boardId);
-  cacheBoards();
-  for (const key of snapshots.keys()) if (key.startsWith(classScope + ':cache:')) snapshots.delete(key);
-  store.clearPrefix(classScope + ':cache:').catch(() => {});
-  if (classScope === scope()) {
-    state.board = null;
-    state.repo = null;
-    state.offline = false;
-    state.jobs = [];
-    state.draftAvailable = false;
-    state.error = message;
-    state.rows = state.fetchedRows = [];
-    state.entry = state.fetchedEntry = null;
-    draw();
-  }
+  editor.sync();
 }
 
 async function pending() {
@@ -413,8 +363,166 @@ function entryFor(key) {
   return [state.entry,...state.rows].find((entry) => entry?.id === key) || null;
 }
 
-function applyEntry(raw) {
-  const entry = normalizeEntry(raw);
+function updateSocial(key, changes, persist = true) {
+  const entry = entryFor(key);
+  if (entry && !entry.deleted && !entry.pending) applyEntry({...entry,...changes},persist);
+}
+
+async function voteFor(key, direction) {
+  const entry = entryFor(key);
+  if (!entry || entry.pending || entry.deleted || state.voting.has(key) || ![-1,1].includes(direction)) return;
+  const {board,repo} = state;
+  const previous = {upvotes:entry.upvotes,downvotes:entry.downvotes,my_vote:entry.my_vote};
+  const next = entry.my_vote === direction ? 0 : direction;
+  state.voting.add(key);
+  updateSocial(key,{
+    upvotes:previous.upvotes - Number(previous.my_vote === 1) + Number(next === 1),
+    downvotes:previous.downvotes - Number(previous.my_vote === -1) + Number(next === -1),
+    my_vote:next,
+  },false);
+  try {
+    const result = await repo.vote(board.id,key,next);
+    if (state.board?.id === board.id) updateSocial(key,result);
+  } catch (error) {
+    if (state.board?.id === board.id) updateSocial(key,previous);
+    say(explain(error));
+  } finally {
+    state.voting.delete(key);
+    draw(false);
+  }
+}
+
+function threadKey(entry) { return scope() + ':comments:' + entry; }
+
+function currentThread(thread) {
+  return state.thread === thread && ! $('discussion').hidden;
+}
+
+function commentMessage(text) {
+  $('comment-message').textContent = text;
+  $('comment-message').hidden = !text;
+}
+
+function drawDiscussion() {
+  const {entry,route} = state;
+  const visible = Boolean(route.view === 'entry' && entry && !entry.deleted && !entry.pending);
+  $('discussion').hidden = !visible;
+  if (!visible) return;
+  if (state.thread?.entry !== entry.id) {
+    const draft = commentDrafts.get(entry.id);
+    state.thread = {entry:entry.id,rows:[],loading:true,more:false,serial:0,request:draft?.request};
+    $('comment-body').value = draft?.text || '';
+    $('comment-send').disabled = false;
+    commentMessage('');
+  }
+  $('comment-count').textContent = String(entry.comment_count);
+  replaceHTML($('comments'),commentList(state.thread),true);
+}
+
+function scrollToDiscussion() {
+  if ($('discussion').hidden) return;
+  $('discussion-heading').focus({preventScroll:true});
+  $('discussion').scrollIntoView({block:'start'});
+}
+
+async function loadComments(more = false) {
+  const thread = state.thread;
+  if (!thread || !currentThread(thread) || thread.fetching || thread.writing) return;
+  const {repo,board} = state;
+  const seq = ++thread.serial;
+  const alive = () => currentThread(thread) && seq === thread.serial;
+  thread.fetching = true;
+  try {
+    if (!more && !thread.rows.length && !repo.demo) {
+      const saved = await store.get(threadKey(thread.entry)).catch(() => null);
+      if (saved && alive()) {
+        Object.assign(thread,saved,{loading:false});
+        drawDiscussion();
+      }
+    }
+    const rows = await repo.comments(board.id,thread.entry,more ? thread.rows.at(-1)?.id : null);
+    if (!alive()) return;
+    thread.rows = more ? [...new Map([...thread.rows,...rows].map((row) => [row.id,row])).values()] : rows;
+    thread.more = rows.length === 25;
+    thread.error = '';
+    if (!repo.demo && !more) saveThread(thread);
+  } catch (error) {
+    if (alive()) thread.error = explain(error);
+  } finally {
+    thread.fetching = false;
+    if (alive()) {
+      thread.loading = false;
+      drawDiscussion();
+    }
+  }
+}
+
+function saveThread(thread) {
+  if (!state.repo.demo) store.put(threadKey(thread.entry),{rows:thread.rows.slice(0,25),more:thread.more || thread.rows.length>25}).catch(() => {});
+}
+
+async function postComment() {
+  const thread = state.thread;
+  if (!thread || !currentThread(thread) || thread.writing) return;
+  const input = $('comment-body');
+  const body = input.value.trim();
+  if (!body) {
+    commentMessage('Wpisz treść komentarza.');
+    input.focus();
+    return;
+  }
+  const {repo,board} = state;
+  if (thread.request?.body !== body) thread.request = {id:id(),body};
+  commentDrafts.set(thread.entry,{text:input.value,request:thread.request});
+  thread.serial++;
+  thread.writing = true;
+  $('comment-send').disabled = true;
+  commentMessage('');
+  try {
+    const posted = await repo.addComment(board.id,thread.entry,thread.request.id,body);
+    const draft = commentDrafts.get(thread.entry);
+    if (draft?.text.trim() === body) commentDrafts.delete(thread.entry);
+    thread.request = null;
+    if (!currentThread(thread)) return;
+    if (input.value.trim() === body) input.value = '';
+    if (!posted.deleted && !thread.rows.some((row) => row.id === posted.id)) {
+      thread.rows.unshift(posted);
+      updateSocial(thread.entry,{comment_count:state.entry.comment_count+1});
+      saveThread(thread);
+    }
+    commentMessage(posted.deleted ? 'Ten komentarz został już usunięty.' : 'Dodano komentarz.');
+  } catch (error) {
+    if (currentThread(thread)) commentMessage(explain(error));
+  } finally {
+    thread.writing = false;
+    thread.loading = false;
+    if (currentThread(thread)) {
+      $('comment-send').disabled = false;
+      drawDiscussion();
+    }
+  }
+}
+
+function confirmCommentRemoval(key, trigger) {
+  const thread = state.thread;
+  if (!thread || thread.writing || !thread.rows.some((row) => row.id === key)) return;
+  const {board,repo} = state;
+  panels.confirm('Usunąć komentarz?','Zniknie z tego wpisu dla wszystkich.',async () => {
+    thread.serial++;
+    await repo.deleteComment(board.id,thread.entry,key);
+    if (!currentThread(thread)) return;
+    thread.rows = thread.rows.filter((row) => row.id !== key);
+    updateSocial(thread.entry,{comment_count:Math.max(0,state.entry.comment_count-1)});
+    saveThread(thread);
+    commentMessage('Usunięto komentarz.');
+  },'Usuń komentarz',trigger);
+}
+
+function applyEntry(raw, persist = true) {
+  const previous = entryFor(raw.id);
+  const social = previous ? {my_vote:previous.my_vote, upvotes:previous.upvotes,
+    downvotes:previous.downvotes, comment_count:previous.comment_count} : {};
+  const entry = normalizeEntry({...social,...raw});
   const index = state.fetchedRows.findIndex((row) => row.id === entry.id);
   const plan = readPlan();
   const eligible = plan && (plan.view === 'deleted' ? entry.deleted : !entry.deleted) &&
@@ -423,20 +531,14 @@ function applyEntry(raw) {
   else if (index >= 0) state.fetchedRows[index] = entry;
   else if (eligible && ['active','search','calendar'].includes(plan.view)) state.fetchedRows.unshift(entry);
   if (state.route.id === entry.id) state.fetchedEntry = entry;
-  if (!state.repo.demo && !entry.pending) {
+  if (persist && !state.repo.demo && !entry.pending) {
     const key = scope() + ':cache:entry:' + entry.id;
-    const value = {at:Date.now(),payload:{entry:raw}};
+    const value = {at:Date.now(),payload:{entry}};
     snapshots.set(key,value);
     store.put(key,value).catch(() => {});
   }
   mergePending();
   draw();
-}
-
-async function invalidateCache() {
-  const prefix = scope() + ':cache:';
-  for (const key of snapshots.keys()) if (key.startsWith(prefix)) snapshots.delete(key);
-  await store.clearPrefix(prefix).catch(() => {});
 }
 
 function afterSave(entry, editing, repeat, message) {
@@ -474,67 +576,76 @@ async function setDone(input) {
   }
 }
 
-function cacheBoards() {
-  if (shared && state.user) store.put(boardListKey(),state.boards).catch(() => {});
+async function migrateDeviceData() {
+  const {board,repo} = state;
+  if (repo.demo) return;
+  const target = scope();
+  const marker = target + ':migrated';
+  try {
+    if (await store.get(marker)) return;
+    const formerUser = (await store.get(repo.namespace + ':session'))?.user?.id;
+    if (isoId(formerUser)) {
+      const prefix = repo.namespace + ':' + formerUser + ':' + board.id;
+      const keys = await store.keys(prefix + ':');
+      for (const key of keys) {
+        const suffix = key.slice(prefix.length);
+        if (!/^:(done$|draft:|outbox:|cache:)/.test(suffix) || await store.get(target + suffix) !== undefined) continue;
+        const saved = await store.get(key);
+        if (suffix.startsWith(':outbox:')) saved.scope = target;
+        if (saved !== undefined) await store.put(target + suffix,saved);
+      }
+    }
+    await store.put(marker,true);
+  } catch { /* Older device data is optional and may be unavailable in private browsing. */ }
 }
 
-function updateBoard(board, render = true) {
-  if (state.board?.id === board.id) state.board = {...state.board,...board};
-  if (board.id !== 'demo') {
-    state.boards = [board,...state.boards.filter((existing) => existing.id !== board.id)];
-    cacheBoards();
-  }
-  if (render) draw();
-}
-
-async function selectBoard(value, {route={view:'home'},replace=false,fromHistory=false} = {}) {
-  const request = ++switching;
+async function activate(board) {
   sequence++;
-  clearTimeout(searchTimer);
-  clearTimeout(toastTimer);
-  $('toast').hidden = true;
-  const board = typeof value === 'string' ? (value === 'demo' ? await demo.info() : state.boards.find((item) => item.id === value)) : value;
-  if (request !== switching) return;
-  if (!board) return;
-  let user = state.user;
-  if (board.id !== 'demo') user = (await shared?.session().catch(() => null))?.user?.id || user;
-  if (request !== switching) return;
-  state.user = user;
   state.board = board;
-  state.repo = board.id === 'demo' ? demo : shared;
-  state.schedule = [];
+  state.done = new Set();
   state.jobs = [];
   state.error = '';
-  state.offline = false;
-  state.waiting = false;
-  state.draftAvailable = false;
-  state.done = new Set();
-  state.expanded = new Set();
-  state.lastSync = null;
-  state.route = safeRoute(route);
-  const remembered = fromHistory ? history.state : memories.get(scope() + ':' + goType(state.route));
-  state.filter = {...emptyFilter(),...remembered?.filter};
-  state.filterOpen = Boolean(remembered?.filterOpen);
-  updateBoard(board,false);
-  const classScope = scope();
-  store.put('active-board',board.id).catch(() => {});
-  if (!fromHistory) history[replace ? 'replaceState' : 'pushState']({filter:state.filter,filterOpen:state.filterOpen},'',routeLink(board.id,state.route));
+  state.route = safeRoute(routeFromLocation());
+  state.filter = {...emptyFilter(),...history.state?.filter};
+  state.filterOpen = Boolean(history.state?.filterOpen);
+  const localScope = scope();
+  history.replaceState(history.state || {},'',routeLink(board.id,state.route));
+  if (!state.repo.demo) store.put(state.repo.namespace + ':public-board',board).catch(() => {});
+  await migrateDeviceData();
   const done = async () => {
-    const saved = await store.get(classScope + ':done').catch(() => null);
-    if (classScope !== scope()) return;
-    const previous = legacyRead(state.repo.demo ? 'homeworker-done-v1-demo' : 'homeworker-done-v1',[]);
-    state.done = new Set(Array.isArray(saved) ? saved : Array.isArray(previous) ? previous : []);
+    const saved = await store.get(localScope + ':done').catch(() => null);
+    if (localScope !== scope()) return;
+    const older = legacyRead(state.repo.demo ? 'homeworker-done-v1-demo' : 'homeworker-done-v1',[]);
+    state.done = new Set(Array.isArray(saved) ? saved : Array.isArray(older) ? older : []);
     draw(false);
   };
-  window.scrollTo(0,0);
-  await Promise.all([loadView({cold:true}),pending(),done(),loadSchedule(classScope)]);
-  if (classScope !== scope()) return;
-  if (remembered?.scroll) window.scrollTo(0,remembered.scroll);
-  if (!state.repo.demo) refresh();
+  await Promise.all([loadView({cold:true}),pending(),done()]);
+  if (state.route.reply) scrollToDiscussion();
+  if (!state.repo.demo && !state.offline) editor.sync();
+}
+
+async function openBoard() {
+  if (updating) return;
+  updating = true;
+  try {
+    const {repo} = state;
+    const key = repo.namespace + ':public-board';
+    let cached = repo.demo ? null : await store.get(key).catch(() => null);
+    if (!isoId(cached?.id)) cached = null;
+    if (cached) {
+      await activate(cached);
+    } else {
+      await activate(await repo.info());
+    }
+  } catch (error) {
+    state.offline = Boolean(error.transient || !navigator.onLine);
+    state.error = explain(error);
+    draw();
+  } finally { updating = false; }
 }
 
 function go(route,{replace=false,historyState=null,restoreScroll=false,focus=true} = {}) {
-  if (!state.board && route.view !== 'home') { panels.classes(); return; }
+  if (!state.board) return;
   if (editor.openNow) return;
   const next = safeRoute(route);
   if (!historyState) rememberView();
@@ -551,9 +662,11 @@ function go(route,{replace=false,historyState=null,restoreScroll=false,focus=tru
   clearTimeout(searchTimer);
   if (focus) window.scrollTo(0,0);
   loadView({cold:true}).then(() => {
+    if (state.route !== next) return;
     if (restoreScroll && memory?.scroll) window.scrollTo(0,memory.scroll);
+    else if (next.reply) scrollToDiscussion();
   });
-  if (focus) requestAnimationFrame(() => (next.view === 'search' ? $('entry-search') : $('main'))?.focus({preventScroll:true}));
+  if (focus && !next.reply) requestAnimationFrame(() => (next.view === 'search' ? $('entry-search') : $('main'))?.focus({preventScroll:true}));
 }
 
 async function action(name, node) {
@@ -561,12 +674,11 @@ async function action(name, node) {
   if (node.closest('#editor')) { await editor.action(name,node); await pending(); return; }
   switch (name) {
     case 'add':
-      if (!newContext()) { panels.classes(node); break; }
+      if (!state.board) break;
       await editor.open({trigger:node,date:validDay(value) ? value :
         ['agenda','calendar'].includes(state.route.view) ? state.route.date : null,
         subject:state.route.subject || state.filter.subject});
       break;
-    case 'switch-board': panels.close(false); rememberView(); await selectBoard(value); break;
     case 'filter-toggle':
       state.filterOpen = !state.filterOpen; rememberView(); draw(); break;
     case 'scope': state.filter.scope = value; rememberView(); await loadView(); break;
@@ -580,6 +692,9 @@ async function action(name, node) {
       break;
     case 'clear-search':
       state.filter.q = ''; rememberView(); await loadView(); $('entry-search')?.focus(); break;
+    case 'vote': await voteFor(node.dataset.id,Number(value)); break;
+    case 'comments-more': await loadComments(true); break;
+    case 'remove-comment': confirmCommentRemoval(Number(node.dataset.id),node); break;
     case 'load-more': await loadView({more:true}); break;
     case 'reload': await refresh(true); break;
     case 'calendar-today': go({...state.route,date:today()},{focus:false}); break;
@@ -609,10 +724,12 @@ document.addEventListener('click',(event) => {
     const {go:view,value,id:entry} = node.dataset;
     if (node.matches('a')) event.preventDefault();
     go({view,id:entry,subject:view === 'subject' ? value : undefined,
-      date:['calendar','agenda'].includes(view) ? value : undefined,tab:view === 'archive' ? value : undefined});
+      date:['calendar','agenda'].includes(view) ? value : undefined,tab:view === 'archive' ? value : undefined,
+      reply:node.dataset.jump === 'comments'});
   } else action(node.dataset.action,node).catch((error) => say(explain(error)));
 });
 document.addEventListener('submit',(event) => {
+  if (event.target.id === 'comment-form') { event.preventDefault(); postComment(); return; }
   if (event.target.id !== 'filters-fields') return;
   event.preventDefault();
   const values = Object.fromEntries(new FormData(event.target));
@@ -628,6 +745,8 @@ document.addEventListener('input',(event) => {
     rememberView();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => loadView(),220);
+  } else if (target.id === 'comment-body' && state.thread) {
+    commentDrafts.set(state.thread.entry,{text:target.value,request:state.thread.request});
   } else if (target.id === 'subject-query') {
     state.subjectQuery = target.value;
     draw(false);
@@ -636,10 +755,6 @@ document.addEventListener('input',(event) => {
 document.addEventListener('change',(event) => {
   if (event.target.dataset.done) setDone(event.target);
 });
-document.addEventListener('toggle',(event) => {
-  const entry = event.target.dataset?.expand;
-  if (entry) event.target.open ? state.expanded.add(entry) : state.expanded.delete(entry);
-},true);
 document.addEventListener('keydown',(event) => {
   const value = event.target.matches('.calendar-day') ? event.target.dataset.value : '';
   const direction = {ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[event.key];
@@ -656,23 +771,12 @@ document.addEventListener('keydown',(event) => {
 window.addEventListener('popstate',async (event) => {
   const next = routeFromLocation();
   if (editor.openNow) await editor.close();
-  if (next.board && next.board !== state.board?.id) {
-    if (next.board === 'demo' || state.boards.some((board) => board.id === next.board)) {
-      await selectBoard(next.board,{route:next,fromHistory:true});
-    } else {
-      sequence++;
-      state.board = state.repo = null;
-      state.error = 'Do tej klasy potrzebujesz zaproszenia.';
-      draw();
-    }
-  } else go(next,{historyState:event.state || {},restoreScroll:true});
+  go(next,{historyState:event.state || {},restoreScroll:true});
 });
 
-function applyTheme() {
-  const dark = state.prefs.theme === 'dark' || (state.prefs.theme === 'system' && themeQuery.matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+function applyAppearance() {
   document.documentElement.classList.toggle('compact',state.prefs.compact);
-  document.querySelector('meta[name=theme-color]').content = dark ? '#17141e' : '#f8f7fb';
+  document.documentElement.classList.toggle('opaque',state.prefs.opaque);
 }
 function savePrefs() {
   store.put('preferences',{...state.prefs}).catch((error) => say(explain(error)));
@@ -681,7 +785,7 @@ function savePrefs() {
 async function maybeRemind() {
   if (!state.prefs.notify || state.route.view !== 'home' || !state.loaded || !state.board || document.hidden) return;
   const day = today();
-  const due = state.rows.filter((entry) => entry.actionable && entry.status !== 'cancelled' &&
+  const due = state.rows.filter((entry) => canComplete(entry) && entry.status !== 'cancelled' &&
     !entry.pending && !state.done.has(entry.id) && entry.date_mode === 'exact' && entry.due_start === day);
   if (!due.length) return;
   const key = scope() + ':reminder:' + day;
@@ -712,14 +816,13 @@ function measureViewport() {
 }
 window.visualViewport?.addEventListener('resize',measureViewport);
 window.addEventListener('resize',measureViewport);
-themeQuery.addEventListener('change',applyTheme);
 window.addEventListener('online',() => refresh(true));
 window.addEventListener('offline',() => { if (!state.repo?.demo) { state.offline = true; renderStatus(); } });
 document.addEventListener('visibilitychange',() => { if (!document.hidden) refresh(); });
 setInterval(() => refresh(),30000);
 
-const ui = {state,shared,scope,restoreFocus,entryFor,go,selectBoard,updateBoard,applyTheme,savePrefs,refresh,
-  pending,applyEntry,afterSave,invalidateCache,say,install,setSchedule:(rows) => { state.schedule = rows; draw(false); }};
+const ui = {state,scope,restoreFocus,entryFor,go,applyAppearance,savePrefs,refresh,
+  pending,applyEntry,afterSave,say,install};
 const editor = new Editor(ui);
 ui.editor = editor;
 const panels = new Panels(ui);
@@ -730,47 +833,17 @@ async function init() {
   history.scrollRestoration = 'manual';
   const saved = await store.get('preferences').catch(() => null);
   Object.assign(state.prefs,saved || {});
-  if (!['system','dark','light'].includes(state.prefs.theme)) state.prefs.theme = 'system';
+  delete state.prefs.theme;
   for (const name of ['recent','favorites']) {
     state.prefs[name] = Array.isArray(state.prefs[name]) ? state.prefs[name].filter((value) => SUBJECTS.includes(value)) : [];
   }
-  applyTheme();
+  applyAppearance();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(() => {});
 
-  const wanted = routeFromLocation();
-  const invite = inviteToken(location.href);
-  if (wanted.board === 'demo' || (!shared && !wanted.board && !invite)) {
-    await selectBoard('demo',{route:wanted,replace:true});
-    return;
-  }
-  if (shared) {
-    const session = await shared.session().catch(() => null);
-    state.user = session?.user?.id || '';
-    if (state.user) {
-      state.boards = await store.get(boardListKey()).catch(() => []) || [];
-      const preferred = wanted.board || await store.get('active-board').catch(() => null);
-      if (!invite && (preferred === 'demo' || state.boards.some((item) => item.id === preferred))) {
-        await selectBoard(preferred,{route:wanted,replace:true});
-      }
-      shared.boards().then((boards) => {
-        state.boards = boards;
-        cacheBoards();
-        if (state.board && !state.repo.demo && !boards.some((board) => board.id === state.board.id)) {
-          forgetAccess(scope(),state.board.id,'Dostęp do tej klasy został odebrany.');
-        } else if (!state.board && !invite) {
-          const first = wanted.board ? boards.find((board) => board.id === wanted.board) : boards[0];
-          if (first) selectBoard(first,{route:wanted,replace:true}).catch((error) => say(explain(error)));
-        }
-      }).catch(() => {});
-    }
-  }
-  if (!state.board) {
-    if (wanted.board && !state.boards.some(({id}) => id === wanted.board)) {
-      state.error = 'Otwórz aktualne zaproszenie, aby uzyskać dostęp do klasy.';
-    }
-    draw();
-  }
-  if (invite) panels.invitation(invite);
+  state.route = safeRoute(routeFromLocation());
+  draw();
+  state.repo.voter = await browserVoter();
+  await openBoard();
 }
 
 init().catch((error) => {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f8f7fb">
+  <meta name="theme-color" content="#09090b">
   <meta name="description" content="Homeworker to wspólny plan klasy. Sprawdź najbliższe zadania, zapisz ważny termin i zobacz, co się zmieniło.">
   <meta name="referrer" content="no-referrer">
   <meta property="og:type" content="website">
@@ -21,49 +21,41 @@
 </head>
 <body>
   <a class="skip" href="#main">Przejdź do treści</a>
-  <div class="shell">
-    <aside class="rail" aria-label="Plan klasy">
-      <a class="brand" href="./" data-go="home">
-        <img src="./favicon.svg" alt="" width="34" height="34">
-        <span>homeworker<span class="brand-dot">.</span></span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./" data-go="home" aria-label="Homeworker, zadania">
+        <img src="./favicon.svg" alt="" width="36" height="36">
+        <span>homeworker</span>
       </a>
-      <button class="class-picker" id="class-desktop" type="button" data-action="classes" aria-haspopup="dialog">
-        <span class="class-initial" id="class-initial" aria-hidden="true">H</span>
-        <span class="class-picker-text"><strong id="class-desktop-name">Plan klasy</strong><small id="class-desktop-role"></small></span>
-        <span class="class-chevron" data-icon="chevrons"></span>
-      </button>
-      <nav class="rail-nav" id="rail-nav" aria-label="Widoki planu"></nav>
-      <div class="rail-footer">
-        <button class="nav-link" type="button" data-action="settings" data-key="rail-settings"><span data-icon="settings"></span> Ustawienia</button>
-        <button class="nav-link" type="button" data-action="help" data-key="rail-help"><span data-icon="help"></span> Pomoc</button>
-      </div>
-    </aside>
-    <div class="workspace">
-      <header class="topbar">
-        <a class="brand brand-mobile" href="./" data-go="home" aria-label="Homeworker, zadania">
-          <img src="./favicon.svg" alt="" width="30" height="30">
-        </a>
-        <button class="class-mobile" type="button" data-action="classes" id="class-mobile" aria-haspopup="dialog">
-          <span id="class-mobile-name">Plan klasy</span><span data-icon="down"></span>
+      <nav class="desktop-nav glass" id="desktop-nav" aria-label="Widoki planu"></nav>
+      <div class="top-tools">
+        <button class="icon-button glass search-button" type="button" data-go="search" data-key="top-search" aria-label="Szukaj we wszystkich wpisach">
+          <span data-icon="search"></span>
         </button>
-        <div class="topbar-context" id="topbar-context"></div>
-        <div class="top-tools">
-          <button class="quiet search-button" type="button" data-go="search" data-key="top-search" aria-label="Szukaj we wszystkich wpisach">
-            <span data-icon="search"></span><span class="desktop-label">Szukaj</span>
-          </button>
-          <button class="primary desktop-add" type="button" data-action="add" data-key="top-add">
-            <span data-icon="plus"></span> Dodaj wpis
-          </button>
-        </div>
-      </header>
-      <main id="main" tabindex="-1">
-        <div id="board-status" class="board-status" role="status" hidden></div>
-        <div id="page-header"></div>
-        <div id="filters"></div>
-        <div id="results"><p class="initial-loading">Otwieranie planu…</p></div>
-      </main>
+        <button class="primary desktop-add" type="button" data-action="add" data-key="top-add" disabled>
+          <span data-icon="plus"></span> Dodaj wpis
+        </button>
+      </div>
     </div>
-  </div>
+  </header>
+  <main id="main" tabindex="-1">
+    <div id="board-status" class="board-status" role="status" hidden></div>
+    <div id="page-header"></div>
+    <div id="filters"></div>
+    <div id="results"><p class="initial-loading">Otwieranie planu…</p></div>
+    <section class="discussion" id="discussion" aria-labelledby="discussion-heading" hidden>
+      <div class="group-head"><h2 id="discussion-heading" tabindex="-1">Komentarze</h2><span class="group-count" id="comment-count"></span></div>
+      <form class="comment-form" id="comment-form">
+        <label class="sr-only" for="comment-body">Treść komentarza</label>
+        <textarea id="comment-body" rows="2" maxlength="1000" required placeholder="Napisz komentarz…"></textarea>
+        <div class="comment-form-foot"><span>Anonimowo</span><button type="submit" class="primary" id="comment-send">
+          Wyślij <span data-icon="send"></span>
+        </button></div>
+      </form>
+      <p class="inline-message" id="comment-message" role="status" hidden></p>
+      <div id="comments"></div>
+    </section>
+  </main>
   <nav class="mobile-nav" id="mobile-nav" aria-label="Nawigacja mobilna"></nav>
 
   <dialog id="editor" class="dialog editor" aria-labelledby="editor-heading">
@@ -93,6 +85,9 @@
             <label class="field" for="entry-date"><span id="date-label">Data</span>
               <input id="entry-date" name="date" type="date" min="1900-01-01" max="9998-12-31">
             </label>
+            <label class="field" for="entry-end" id="date-end-field" hidden><span>Do</span>
+              <input id="entry-end" name="end" type="date" min="1900-01-01" max="9998-12-31">
+            </label>
           </div>
           <p class="field-hint" id="date-preview"></p>
         </fieldset>
@@ -103,7 +98,7 @@
               <label class="field" for="entry-kind"><span>Aktywność</span><select name="kind" id="entry-kind"></select></label>
               <label class="field" for="entry-certainty"><span>Pewność</span><select name="certainty" id="entry-certainty"></select></label>
             </div>
-            <label class="check-line"><input id="entry-actionable" name="actionable" type="checkbox"> Do zrobienia</label>
+            <label class="check-line" id="actionable-field"><input id="entry-actionable" name="actionable" type="checkbox"> Do zrobienia</label>
             <label class="field" for="entry-description"><span>Notatka</span>
               <textarea name="description" id="entry-description" maxlength="4000" rows="3" placeholder="Zakres materiału, polecenie lub ustalenia"></textarea>
             </label>

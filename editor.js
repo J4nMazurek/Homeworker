@@ -1,4 +1,5 @@
-import {ACTIVITY, CONFIDENCE, SUBJECTS, cap, dateText, fullDate, id, monday, nextLesson, normalizeEntry, safeLink, shift, today, validDay} from './model.js';
+import {ACTIVITY, CONFIDENCE, SUBJECTS, canComplete, cap, dateText, fullDate, id, isAssessment, isDateRange, monday,
+  normalizeEntry, resolveDeadline, safeLink, shift, today, validDay} from './model.js';
 import {explain, makeAttachment, store} from './data.js';
 import {button, contentOf, entryMeta, esc, icon, options} from './views.js';
 
@@ -8,30 +9,34 @@ const $form = () => $('editor-form');
 const field = (name) => $form().elements.namedItem(name);
 const clone = (value) => structuredClone(value);
 const assetInfo = ({blob, bucket, ...metadata}) => metadata;
-const newDate = (choice, date = '') => ({choice, date});
+const newDate = (choice, date = '', end = '') => ({choice, date, end});
 
 function draftFrom(entry, launchDate, subject, duplicate) {
   const date = duplicate ? newDate('unknown') : entry?.date_mode === 'exact' && validDay(entry.due_start)
-    ? newDate('exact', entry.due_start) : entry?.date_mode === 'week' && validDay(entry.due_start)
-      ? newDate('range', entry.due_start) : launchDate ? newDate('exact', launchDate) : newDate('unknown');
+    ? newDate('exact', entry.due_start) : isDateRange(entry?.date_mode) && validDay(entry.due_start)
+      ? newDate('range', entry.due_start, entry.due_end) : launchDate ? newDate('exact', launchDate) : newDate('unknown');
   return {
     ...date, subject: entry?.subject || subject || '', title: entry?.title || '', kind: entry?.kind || 'other',
     certainty: duplicate ? 'uncertain' : entry?.certainty || 'uncertain', description: entry?.description || '',
     checkpoints: entry?.checkpoints?.join('\n') || '',
     url: entry?.url || '', event: duplicate ? '' : entry?.event_on || '', time: duplicate ? '' : entry?.event_time?.slice(0,5) || '',
-    actionable: entry?.actionable ?? true, status: duplicate ? 'open' : entry?.status || 'open',
+    actionable: entry ? canComplete(entry) : true, status: duplicate ? 'open' : entry?.status || 'open',
     assets: duplicate ? [] : entry?.attachments || [], repeat: 1,
   };
 }
 
 function resolvedDate(draft) {
-  if (draft.choice === 'unknown') return {date_mode:'unknown', due_start:null, due_end:null};
-  if (!validDay(draft.date)) return null;
-  if (['range','week','next-week'].includes(draft.choice)) {
-    const start = monday(draft.date);
-    return {date_mode:'week', due_start:start, due_end:shift(start,6)};
+  return resolveDeadline(draft.choice,draft.date,draft.end);
+}
+
+function upgradeDraft(draft) {
+  if (draft.end === undefined && ['week','next-week','range'].includes(draft.choice) && validDay(draft.date)) {
+    const date = monday(draft.date);
+    return {...draft,...newDate('range',date,shift(date,6))};
   }
-  return {date_mode:'exact', due_start:draft.date, due_end:draft.date};
+  if (draft.choice === 'lesson') return {...draft,choice:'exact'};
+  if (['week','next-week'].includes(draft.choice)) return {...draft,...newDate('range')};
+  return {...draft,end:draft.end || ''};
 }
 
 export function draftKey(scope, entry = 'new') { return scope + ':draft:' + entry; }
@@ -92,6 +97,7 @@ export class Editor {
       session.dirty = true;
       session.latest = job.latest;
     }
+    session.draft = upgradeDraft(session.draft);
     this.#setFields();
     $('editor').showModal();
     const first = session.draft.subject ? (mode === 'move' ? $('date-options').querySelector('button') : field('title')) : field('subject');
@@ -105,7 +111,8 @@ export class Editor {
     const prefs = this.#ui.state.prefs;
     $('editor-heading').textContent = mode === 'duplicate' ? 'Duplikat wpisu' :
       mode === 'move' ? 'Zmień termin' : base ? 'Edytuj wpis' : 'Nowy wpis';
-    $('editor-context').textContent = this.#ui.state.repo.demo ? 'Demo · zapis na tym urządzeniu' : this.#ui.state.board.name + ' · widoczne w klasie';
+    $('editor-context').textContent = this.#ui.state.repo.demo ? 'Zapis lokalny · Demo' : '';
+    $('editor-context').hidden = !this.#ui.state.repo.demo;
     field('subject').innerHTML = options(SUBJECTS, draft.subject, 'Wybierz przedmiot');
     $('subject-hint').hidden = !base?.legacy_subject || Boolean(draft.subject);
     $('subject-hint').textContent = 'Dawny przedmiot: ' + (base?.legacy_subject ?? '') + '. Wybierz przedmiot z listy.';
@@ -117,6 +124,8 @@ export class Editor {
     field('certainty').innerHTML = options(CONFIDENCE, draft.certainty);
     for (const name of ['title','description','checkpoints','url','event','time','status','repeat']) field(name).value = draft[name] ?? '';
     field('actionable').checked = draft.actionable;
+    $('actionable-field').hidden = isAssessment(draft.kind);
+    field('actionable').disabled = isAssessment(draft.kind);
     $('entry-advanced').open = Boolean(draft.description || draft.checkpoints || draft.event || draft.url || draft.status === 'cancelled');
     $('entry-files').open = draft.assets.length > 0;
     $('repeat-field').hidden = Boolean(base);
@@ -134,19 +143,17 @@ export class Editor {
   #dateFields(selected, focus) {
     const {draft} = this.#session;
     const day = today();
-    const lesson = nextLesson(this.#ui.state.schedule, draft.subject, day);
     const choices = [
       ['today','Dzisiaj',day], ['tomorrow','Jutro',shift(day,1)],
-      ['week','Ten tydzień',monday(day)], ['next-week','Następny tydzień',shift(monday(day),7)],
-      ['unknown','Do ustalenia',''], ['exact','Inna data',draft.date], ['range','Inny tydzień',draft.date],
+      ['exact','Data',draft.date], ['range','Zakres dat',draft.date], ['unknown','Do ustalenia',draft.date],
     ];
-    if (lesson) choices.splice(2,0,['lesson','Następna lekcja',lesson]);
     if (selected) {
       const choice = choices.find(([key]) => key === selected);
       if (!choice) return;
-      Object.assign(draft, newDate(selected, choice[2]));
+      Object.assign(draft, newDate(selected, choice[2], draft.end));
     }
-    const custom = draft.choice === 'exact' || draft.choice === 'range';
+    const range = draft.choice === 'range';
+    const custom = draft.choice === 'exact' || range;
     $('date-options').innerHTML = choices.map(([key,label]) =>
       button(label, {action:'date-choice', value:key, style:'chip', key:'date-' + key,
         extra:' aria-pressed="' + (key === draft.choice) + '"'})).join('');
@@ -154,10 +161,11 @@ export class Editor {
     field('date').disabled = !custom;
     field('date').required = custom;
     field('date').value = draft.date || '';
-    $('date-label').textContent = draft.choice === 'range' ? 'Dowolny dzień w wybranym tygodniu' : 'Data terminu';
-    const exact = resolvedDate(draft)?.date_mode === 'exact';
-    field('repeat').disabled = !exact;
-    if (!exact) field('repeat').value = '1';
+    $('date-label').textContent = range ? 'Od' : 'Data terminu';
+    $('date-end-field').hidden = !range;
+    field('end').disabled = !range;
+    field('end').required = range;
+    field('end').value = draft.end || '';
     if (focus) {
       if (custom) field('date').focus({preventScroll:true});
       else $('date-options').querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
@@ -168,10 +176,20 @@ export class Editor {
   #dateSummary() {
     const {draft} = this.#session;
     const date = resolvedDate(draft);
-    const hint = date ? dateText({...date,actionable:draft.actionable}) || 'Bez terminu' : 'Wybierz datę';
+    const range = draft.choice === 'range';
+    const reversed = range && validDay(draft.date) && validDay(draft.end) && draft.end<draft.date;
+    field('end').setCustomValidity(reversed ? 'Data końcowa musi przypadać w tym samym dniu lub później.' : '');
+    field('end').min = range && validDay(draft.date) ? draft.date : '1900-01-01';
+    const exact = date?.date_mode === 'exact';
+    field('repeat').disabled = !exact;
+    if (!exact) field('repeat').value = '1';
+    else field('repeat').value = String(draft.repeat || 1);
+    const hint = date ? dateText({...date,kind:draft.kind,actionable:draft.actionable}) || 'Bez terminu' :
+      range ? 'Wybierz początek i koniec' : 'Wybierz datę';
     $('date-preview').textContent = date?.due_end && date.due_end < today()
-      ? 'Wybrano minioną datę · ' + hint : date?.date_mode === 'week' ? 'Termin orientacyjny · ' + hint : '';
-    $('save-date').textContent = date?.date_mode === 'exact' && draft.date ? fullDate(draft.date) : hint;
+      ? 'Wybrano minioną datę' : reversed ? 'Data końcowa nie może być wcześniejsza.' : '';
+    $('save-date').textContent = exact ? fullDate(date.due_start) : date?.date_mode === 'range'
+      ? fullDate(date.due_start) + ' – ' + fullDate(date.due_end) : hint;
     $('details-summary').textContent = draft.kind === 'other' ? '' : ACTIVITY[draft.kind];
   }
 
@@ -187,7 +205,9 @@ export class Editor {
         target.name === 'repeat' ? Number(target.value) : target.value;
     } else return;
     if (target.name === 'kind') {
-      field('actionable').checked = !nonTasks.has(target.value);
+      $('actionable-field').hidden = isAssessment(target.value);
+      field('actionable').disabled = isAssessment(target.value);
+      field('actionable').checked = !isAssessment(target.value) && !nonTasks.has(target.value);
       session.draft.actionable = field('actionable').checked;
       $('checkpoints-field').hidden = target.value !== 'project' && !session.draft.checkpoints;
     }
@@ -308,7 +328,7 @@ export class Editor {
     return {
       ...date, subject:draft.subject, kind:draft.kind, title:draft.title.trim(), description:draft.description.trim(),
       certainty:draft.certainty, event_on:validDay(draft.event) ? draft.event : null, event_time:draft.time || null,
-      status:draft.status || 'open', actionable:draft.actionable, url:url || null,
+      status:draft.status || 'open', actionable:canComplete(draft), url:url || null,
       attachments:draft.assets.filter((asset) => asset.bucket !== 'hw-photos').map(assetInfo),
       photos:draft.assets.filter((asset) => asset.bucket === 'hw-photos').map((asset) => asset.path),
       checkpoints,
@@ -430,12 +450,13 @@ export class Editor {
     if (merge) {
       const base = draftFrom(session.base);
       for (const key of Object.keys(next)) {
-        if (key === 'date' || key === 'choice') continue;
+        if (['date','choice','end'].includes(key)) continue;
         if (JSON.stringify(local[key]) !== JSON.stringify(base[key])) next[key] = local[key];
       }
       if (JSON.stringify(resolvedDate(local)) !== JSON.stringify(resolvedDate(base))) {
         next.choice = local.choice;
         next.date = local.date;
+        next.end = local.end;
       }
     } else if (session.job) {
       await store.remove(outboxKey(session.scope,session.entryId)).catch(() => {});

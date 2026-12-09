@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {SUBJECTS, calendarFile, dateMatches, entryGroup, matchesEntry, monthGrid, normalizeEntry, readLegacySubject,
-  warsawTime} from '../model.js';
+import {SUBJECTS, calendarFile, canComplete, dateMatches, entryGroup, matchesEntry, monthGrid, normalizeEntry,
+  readLegacySubject, resolveDeadline, warsawTime} from '../model.js';
 
 const row = {id:'sample', subject:'polski', title:'Język i środki stylistyczne', description:'Lektura',
   actionable:true, date_mode:'exact', due_start:'2026-12-10', due_end:'2026-12-10', status:'open'};
@@ -32,6 +32,28 @@ test('search accepts unaccented words across fields in either order', () => {
   assert.equal(matchesEntry(row,{q:'polski jezyk srodki'}),true);
   assert.equal(matchesEntry(row,{q:'srodki jezyk polski'}),true);
   assert.equal(matchesEntry(row,{q:'fizyka jezyk'}),false);
+});
+
+test('a date range keeps both chosen dates inclusive', () => {
+  const range = resolveDeadline('range','2026-12-14','2026-12-17');
+  assert.deepEqual(range,{date_mode:'range',due_start:'2026-12-14',due_end:'2026-12-17'});
+  const entry = {...row,...range,certainty:'confirmed'};
+  assert.equal(dateMatches(entry,'2026-12-17'),true);
+  assert.equal(dateMatches(entry,'2026-12-18'),false);
+  assert.equal(entryGroup(entry,'2026-12-17',false),'week');
+  assert.equal(entryGroup(entry,'2026-12-18',false),'overdue');
+  assert.equal(resolveDeadline('range','2026-12-17','2026-12-14'),null);
+  assert.equal(resolveDeadline('range','2026-12-14',''),null);
+  assert.match(calendarFile([entry]),/DTSTART;VALUE=DATE:20261214\r\nDTEND;VALUE=DATE:20261218/);
+});
+
+test('assessments stay off personal checklists, including older entries', () => {
+  for (const kind of ['test','quiz']) {
+    const assessment = {...row,kind};
+    assert.equal(canComplete(assessment),false);
+    assert.equal(entryGroup(assessment,'2026-12-11',false),'logged');
+  }
+  assert.equal(canComplete({...row,kind:'homework'}),true);
 });
 
 test('legacy attachments survive repeat normalization without duplication', () => {

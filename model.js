@@ -11,7 +11,6 @@ export const ACTIVITY = {
 };
 
 export const CONFIDENCE = {confirmed: 'Potwierdzone', likely: 'Zapowiedź', uncertain: 'Do potwierdzenia'};
-export const ROLES = {owner: 'Opiekun', editor: 'Może dodawać i edytować', viewer: 'Tylko odczyt'};
 export const WEEKDAYS = ['Poniedziałek', 'Wtorek', 'Środa', 'Czwartek', 'Piątek', 'Sobota', 'Niedziela'];
 export const WEEK_SHORT = ['Pn', 'Wt', 'Śr', 'Cz', 'Pt', 'So', 'Nd'];
 export const CHANGE = {
@@ -45,10 +44,22 @@ export const shortDate = (date) => validDay(date) ? shortDay.format(ms(date)) : 
 export const fullDate = (date) => validDay(date) ? fullDay.format(ms(date)) : '';
 export const dateStamp = (value) => value && Number.isFinite(Date.parse(value)) ? stamp.format(new Date(value)) : '';
 export const monthLabel = (month) => cap(monthFormat.format(ms(month + '-01')));
-export const editRole = (role) => role === 'owner' || role === 'editor';
+export const isAssessment = (kind) => kind === 'test' || kind === 'quiz';
+export const canComplete = (entry) => Boolean(entry.actionable && !isAssessment(entry.kind));
+export const isDateRange = (mode) => mode === 'range' || mode === 'week';
 export const firstDay = (date) => date.slice(0, 7) + '-01';
 export const isoId = (id) => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id ?? '');
 export const id = () => globalThis.crypto.randomUUID();
+
+export function resolveDeadline(choice, start, end) {
+  if (choice === 'unknown') return {date_mode: 'unknown', due_start: null, due_end: null};
+  if (!validDay(start)) return null;
+  if (choice === 'range') {
+    if (!validDay(end) || end < start) return null;
+    return {date_mode: end === start ? 'exact' : 'range', due_start: start, due_end: end};
+  }
+  return {date_mode: 'exact', due_start: start, due_end: start};
+}
 
 export function moveMonth(month, step) {
   const date = new Date(ms(month + '-01'));
@@ -80,6 +91,7 @@ export function normalizeEntry(raw) {
   const attachments = Array.isArray(raw.attachments) ? raw.attachments.filter((file) => file && typeof file.path === 'string') : [];
   return {
     actionable: true, status: 'open', revision: 1, certainty: 'uncertain', description: '',
+    upvotes: 0, downvotes: 0, my_vote: 0, comment_count: 0,
     ...raw,
     subject,
     legacy_subject: raw.legacy_subject || (!subject ? raw.subject : '') || '',
@@ -121,12 +133,12 @@ export function dateText(entry, day = today()) {
     const relative = date === day ? 'Dzisiaj' : date === shift(day, 1) ? 'Jutro' : '';
     return [relative, date.slice(0, 4) === day.slice(0, 4) ? shortDate(date) : fullDate(date)].filter(Boolean).join(', ');
   }
-  if (entry.date_mode === 'week' && validDay(entry.due_start) && validDay(entry.due_end)) {
+  if (isDateRange(entry.date_mode) && validDay(entry.due_start) && validDay(entry.due_end)) {
     const yearNeeded = entry.due_end.slice(0, 4) !== day.slice(0, 4) || entry.due_start.slice(0, 4) !== entry.due_end.slice(0, 4);
     const label = yearNeeded ? fullDate : shortDate;
     return label(entry.due_start) + ' – ' + label(entry.due_end);
   }
-  return entry.actionable ? 'Termin do ustalenia' : '';
+  return canComplete(entry) || isAssessment(entry.kind) ? 'Termin do ustalenia' : '';
 }
 
 const labelOrder = ['overdue', 'today', 'tomorrow', 'week', 'later', 'unknown', 'logged'];
@@ -137,27 +149,28 @@ export const GROUP_LABEL = {
 
 export function entryGroup(entry, day, completed) {
   if (entry.status === 'cancelled') return 'logged';
+  const task = canComplete(entry);
   if (entry.date_mode !== 'unknown' && validDay(entry.due_end)) {
-    if (entry.due_end < day) return entry.actionable && !completed ? 'overdue' : 'logged';
-    if (entry.date_mode === 'week') return entry.due_start <= shift(monday(day), 6) ? 'week' : 'later';
+    if (entry.due_end < day) return task && !completed ? 'overdue' : 'logged';
+    if (isDateRange(entry.date_mode)) return entry.due_start <= shift(monday(day), 6) ? 'week' : 'later';
     if (entry.due_start === day) return 'today';
     if (entry.due_start === shift(day, 1)) return 'tomorrow';
     return entry.due_start <= shift(monday(day), 6) ? 'week' : 'later';
   }
-  if (!entry.actionable && validDay(entry.event_on)) {
+  if (!task && validDay(entry.event_on)) {
     if (entry.event_on < day) return 'logged';
     if (entry.event_on === day) return 'today';
     if (entry.event_on === shift(day, 1)) return 'tomorrow';
     return entry.event_on <= shift(monday(day), 6) ? 'week' : 'later';
   }
-  return !entry.actionable ? 'logged' : 'unknown';
+  return task || isAssessment(entry.kind) ? 'unknown' : 'logged';
 }
 
 export function arrange(entries, day, done) {
   const result = new Map(labelOrder.map((group) => [group, []]));
   for (const entry of entries) result.get(entryGroup(entry, day, done.has(entry.id))).push(entry);
   for (const [group, list] of result) {
-    list.sort((a, b) => Number(done.has(a.id)) - Number(done.has(b.id)) ||
+    list.sort((a, b) => Number(canComplete(a) && done.has(a.id)) - Number(canComplete(b) && done.has(b.id)) ||
       (group === 'logged'
         ? b.updated_at.localeCompare(a.updated_at)
         : (a.due_start || a.event_on || '9999').localeCompare(b.due_start || b.event_on || '9999')) ||
@@ -181,15 +194,6 @@ export function matchesEntry(entry, {subject, kind, certainty, q, from, to}) {
   return words.every((word) => text.includes(word));
 }
 
-export function nextLesson(schedule, subject, day = today()) {
-  const slots = schedule.filter((slot) => slot.subject === subject);
-  for (let offset = 1; offset <= 7 && slots.length; offset++) {
-    const date = shift(day, offset);
-    if (slots.some((slot) => slot.weekday === weekday(date) + 1)) return date;
-  }
-  return '';
-}
-
 export function sampleEntries(day = today()) {
   const add = (n, fields) => ({
     id: 'demo-' + n, description: '', certainty: 'confirmed', status: 'open', actionable: true, revision: 1,
@@ -198,12 +202,13 @@ export function sampleEntries(day = today()) {
     due_end: fields.due_end ?? fields.due_start ?? null,
   });
   return [
-    add(4, {subject: 'chemia', kind: 'homework', title: 'Uzupełnij notatki z reakcji', due_start: day}),
+    add(4, {subject: 'chemia', kind: 'homework', title: 'Uzupełnij notatki z reakcji',
+      description: 'Zapisz równania reakcji z ostatniej lekcji.', due_start: day}),
     add(1, {subject: 'polski', kind: 'homework', title: 'Zadania 1–5, str. 126', description: 'Zeszyt ćwiczeń.', due_start: shift(day, 1)}),
     add(0, {subject: 'matematyka', kind: 'test', title: 'Funkcje wykładnicze i logarytmy',
-      description: 'Cały dział, bez zadań z parametrem.', due_start: shift(day, 1)}),
+      description: 'Cały dział, bez zadań z parametrem.', actionable: false, due_start: shift(day, 1)}),
     add(2, {subject: 'francuski', kind: 'quiz', title: 'Passé composé', certainty: 'likely',
-      date_mode: 'week', due_start: shift(monday(day), 7), due_end: shift(monday(day), 13)}),
+      actionable: false, date_mode: 'range', due_start: shift(monday(day), 7), due_end: shift(monday(day), 10)}),
     add(3, {subject: 'polski', kind: 'reading', title: 'Potop', date_mode: 'unknown', certainty: 'uncertain'}),
     add(5, {subject: 'historia', kind: 'lesson', title: 'Powtórka z dwudziestolecia',
       description: 'Mapa pojęć jest w zeszycie.', date_mode: 'unknown', event_on: shift(day, -1), actionable: false}),
@@ -246,7 +251,7 @@ function foldLine(line) {
   return result;
 }
 
-export function calendarFile(entries, {board, minutes = 0, schedule = []} = {}) {
+export function calendarFile(entries, {board, minutes = 0} = {}) {
   const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Homeworker//Plan klasy//PL',
     'CALSCALE:GREGORIAN', 'X-WR-CALNAME:' + icalText(board?.name || 'Homeworker')];
   const created = icalStamp(new Date());
@@ -254,8 +259,9 @@ export function calendarFile(entries, {board, minutes = 0, schedule = []} = {}) 
     if (entry.deleted || entry.status === 'cancelled') continue;
     const dates = [];
     if (validDay(entry.event_on)) dates.push({day:entry.event_on,time:entry.event_time,suffix:'-event'});
-    if (validDay(entry.due_start) && (entry.event_on !== entry.due_start || entry.date_mode === 'week')) {
-      dates.push({day:entry.due_start,end:entry.due_end,approx:entry.date_mode === 'week',suffix:'-due'});
+    if (validDay(entry.due_start) && (entry.event_on !== entry.due_start || isDateRange(entry.date_mode))) {
+      dates.push({day:entry.due_start,end:entry.due_end,range:isDateRange(entry.date_mode),
+        approximate:entry.date_mode === 'week',suffix:'-due'});
     }
     for (const date of dates) {
       const time = date.time ? warsawTime(date.day,date.time) : NaN;
@@ -264,28 +270,15 @@ export function calendarFile(entries, {board, minutes = 0, schedule = []} = {}) 
         'SUMMARY:' + icalText(dates.length > 1 && date.suffix === '-due' ? title + ' (termin)' : title));
       if (Number.isFinite(time)) lines.push('DTSTART:' + icalStamp(time));
       else lines.push('DTSTART;VALUE=DATE:' + icalDate(date.day),
-        'DTEND;VALUE=DATE:' + icalDate(shift(date.approx && validDay(date.end) ? date.end : date.day, 1)));
-      const description = [date.approx ? 'Orientacyjny termin. ' + dateText(entry) : '',
+        'DTEND;VALUE=DATE:' + icalDate(shift(date.range && validDay(date.end) ? date.end : date.day, 1)));
+      const description = [date.approximate ? 'Orientacyjny termin. ' + dateText(entry) : '',
         entry.description,safeLink(entry.url)].filter(Boolean).join('\n');
       if (description) lines.push('DESCRIPTION:' + icalText(description));
-      if (entry.certainty !== 'confirmed' || date.approx) lines.push('STATUS:TENTATIVE');
+      if (entry.certainty !== 'confirmed' || date.approximate) lines.push('STATUS:TENTATIVE');
       if (minutes > 0) lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-PT' + minutes + 'M',
         'DESCRIPTION:' + icalText(entry.title), 'END:VALARM');
       lines.push('END:VEVENT');
     }
   }
-  for (const slot of schedule) {
-    const day = today();
-    const date = shift(day, (slot.weekday - 1 - weekday(day) + 7) % 7);
-    lines.push('BEGIN:VEVENT', 'UID:' + slot.id + '@homeworker-plan', 'DTSTAMP:' + created,
-      'SUMMARY:' + icalText(cap(slot.subject)), 'DTSTART;TZID=Europe/Warsaw:' + icalDate(date) + 'T' + slot.start_time.replaceAll(':', '').slice(0, 4) + '00',
-      'DTEND;TZID=Europe/Warsaw:' + icalDate(date) + 'T' + slot.end_time.replaceAll(':', '').slice(0, 4) + '00',
-      'RRULE:FREQ=WEEKLY', 'LOCATION:' + icalText(slot.place), 'END:VEVENT');
-  }
-  if (schedule.length) lines.splice(5, 0,
-    'BEGIN:VTIMEZONE', 'TZID:Europe/Warsaw', 'BEGIN:DAYLIGHT', 'DTSTART:19960331T020000',
-    'TZOFFSETFROM:+0100', 'TZOFFSETTO:+0200', 'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU', 'END:DAYLIGHT',
-    'BEGIN:STANDARD', 'DTSTART:19961027T030000', 'TZOFFSETFROM:+0200', 'TZOFFSETTO:+0100',
-    'RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU', 'END:STANDARD', 'END:VTIMEZONE');
   return lines.concat('END:VCALENDAR', '').map(foldLine).join('\r\n');
 }

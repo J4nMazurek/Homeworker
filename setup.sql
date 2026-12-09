@@ -1,7 +1,7 @@
--- Homeworker. Run in the Supabase SQL Editor before publishing this version.
--- With an older installation, this closes the public board and photo bucket immediately.
--- See README.md for the operator-only procedure to move legacy entries into a private class.
+-- Homeworker. Run in Supabase SQL Editor to enable one open, shared board.
+-- If upgrading with several former boards, select which one to publish below.
 begin;
+-- select set_config('homeworker.open_board', 'EXISTING-BOARD-UUID', true);
 
 create schema if not exists homeworker;
 revoke all on schema homeworker from public;
@@ -35,27 +35,6 @@ create table if not exists public.hw_boards (
   retention_days integer not null default 90 check (retention_days between 30 and 730),
   created_at timestamptz not null default now()
 );
-create table if not exists public.hw_members (
-  board_id uuid not null references public.hw_boards(id) on delete cascade,
-  user_id uuid not null,
-  role text not null check (role in ('owner','editor','viewer')),
-  alias text not null default ('Osoba ' || upper(left(replace(gen_random_uuid()::text,'-',''),5))),
-  joined_at timestamptz not null default now(),
-  primary key(board_id,user_id)
-);
-create index if not exists hw_member_user on public.hw_members(user_id,board_id);
-create table if not exists public.hw_invites (
-  id uuid primary key default gen_random_uuid(),
-  board_id uuid not null references public.hw_boards(id) on delete cascade,
-  token_hash bytea not null unique,
-  role text not null check (role in ('owner','editor','viewer')),
-  created_at timestamptz not null default now(),
-  expires_at timestamptz not null,
-  remaining integer not null check (remaining >= 0),
-  revoked boolean not null default false
-);
-create index if not exists hw_invites_board on public.hw_invites(board_id,created_at desc);
-
 create table if not exists public.hw_assignments (
   id uuid primary key default gen_random_uuid(),
   subject text check (char_length(btrim(subject)) between 1 and 80),
@@ -134,26 +113,6 @@ create table if not exists public.hw_receipts (
   revision integer not null,
   primary key(board_id,request_id)
 );
-create table if not exists public.hw_schedule (
-  id uuid primary key default gen_random_uuid(),
-  board_id uuid not null references public.hw_boards(id) on delete cascade,
-  subject text not null check (subject = any(homeworker.subjects())),
-  weekday integer not null check (weekday between 1 and 7),
-  start_time time(0) not null,
-  end_time time(0) not null check (end_time > start_time and end_time < '24:00'),
-  place text not null default '' check (char_length(place) <= 60)
-);
-create index if not exists hw_schedule_board on public.hw_schedule(board_id,weekday,start_time);
-create table if not exists public.hw_reports (
-  id uuid primary key default gen_random_uuid(),
-  board_id uuid not null references public.hw_boards(id) on delete cascade,
-  assignment_id uuid not null references public.hw_assignments(id) on delete cascade,
-  reporter uuid not null,
-  reason text not null check (char_length(btrim(reason)) between 1 and 500),
-  resolved boolean not null default false,
-  created_at timestamptz not null default now()
-);
-create index if not exists hw_reports_open on public.hw_reports(board_id,resolved,created_at desc);
 create table if not exists public.hw_cleanup (
   board_id uuid not null references public.hw_boards(id) on delete cascade,
   bucket text not null,
@@ -166,6 +125,62 @@ create table if not exists public.hw_removed_entries (
   primary key(board_id,entry_id)
 );
 
+-- Older installations allowed only exact dates or full weeks. Keep both and add inclusive ranges.
+alter table public.hw_assignments drop constraint if exists hw_assignments_date_mode_check;
+alter table public.hw_assignments drop constraint if exists hw_assignments_check;
+alter table public.hw_assignments drop constraint if exists hw_valid_dates;
+alter table public.hw_assignments add constraint hw_valid_dates check (
+  (date_mode='unknown' and due_start is null and due_end is null) or
+  (date_mode='exact' and due_start is not null and due_end is not null and due_end=due_start) or
+  (date_mode='week' and due_start is not null and due_end is not null and due_end=due_start+6) or
+  (date_mode='range' and due_start is not null and due_end is not null and due_end>=due_start)
+);
+alter table public.hw_receipts alter column user_id drop not null;
+drop trigger if exists hw_record_change on public.hw_assignments;
+
+create table if not exists homeworker.public_board (
+  singleton boolean primary key default true check(singleton),
+  board_id uuid not null references public.hw_boards(id)
+);
+do $$
+declare chosen uuid;
+declare requested text := nullif(current_setting('homeworker.open_board',true),'');
+declare existing integer;
+begin
+  select board_id into chosen from homeworker.public_board where singleton;
+  if chosen is null then
+    if requested is not null then
+      select id into chosen from public.hw_boards where id=requested::uuid;
+      if chosen is null then raise exception 'The selected Homeworker board does not exist'; end if;
+    else
+      select count(*),(array_agg(id))[1] into existing,chosen from public.hw_boards;
+      if existing>1 then raise exception 'Several Homeworker boards exist. Set homeworker.open_board at the top of setup.sql'; end if;
+      if existing=0 then insert into public.hw_boards(name) values('Plan klasy') returning id into chosen; end if;
+    end if;
+    insert into homeworker.public_board(board_id) values(chosen);
+  elsif requested is not null and chosen<>requested::uuid then
+    raise exception 'A Homeworker board is already published';
+  end if;
+  -- Entries from the original single-board version were already public.
+  update public.hw_assignments set board_id=chosen where board_id is null;
+end $$;
+
+create table if not exists public.hw_comments (
+  id bigint generated always as identity primary key,
+  assignment_id uuid not null references public.hw_assignments(id) on delete cascade,
+  request_id uuid not null unique,
+  body text not null check (char_length(btrim(body)) between 1 and 1000),
+  created_at timestamptz not null default now(),
+  deleted boolean not null default false
+);
+create index if not exists hw_comment_thread on public.hw_comments(assignment_id,id desc) where not deleted;
+create table if not exists public.hw_votes (
+  assignment_id uuid not null references public.hw_assignments(id) on delete cascade,
+  voter uuid not null,
+  vote smallint not null check(vote in (-1,1)),
+  primary key(assignment_id,voter)
+);
+
 drop policy if exists hw_read on public.hw_assignments;
 drop policy if exists hw_add on public.hw_assignments;
 drop policy if exists hw_edit on public.hw_assignments;
@@ -173,167 +188,78 @@ drop policy if exists hw_history_read on public.hw_history;
 do $$
 declare relation text;
 begin
-  foreach relation in array array['hw_boards','hw_members','hw_invites','hw_assignments','hw_history',
-    'hw_changes','hw_receipts','hw_schedule','hw_reports','hw_cleanup','hw_removed_entries'] loop
-    execute format('alter table public.%I enable row level security', relation);
-    execute format('revoke all on public.%I from public, anon, authenticated', relation);
+  foreach relation in array array['hw_boards','hw_assignments','hw_history','hw_changes','hw_receipts',
+    'hw_cleanup','hw_removed_entries','hw_comments','hw_votes','hw_members','hw_invites','hw_schedule','hw_reports'] loop
+    if to_regclass('public.'||relation) is not null then
+      execute format('alter table public.%I enable row level security', relation);
+      execute format('revoke all on public.%I from public, anon, authenticated', relation);
+    end if;
   end loop;
 end $$;
--- Remove the old column grants as well as table grants.
 revoke insert (subject,kind,title,description,certainty,date_mode,due_start,due_end,photos),
   update (subject,kind,title,description,certainty,date_mode,due_start,due_end,photos,deleted)
   on public.hw_assignments from anon, authenticated;
 
-create or replace function homeworker.role_for(p_board uuid) returns text
-language sql stable security definer set search_path = '' as $$
-  select role from public.hw_members where board_id=p_board and user_id=auth.uid();
+create or replace function homeworker.public_board_id() returns uuid
+language sql stable set search_path = '' as $$
+  select board_id from homeworker.public_board where singleton;
 $$;
 
-create or replace function homeworker.check_role(p_board uuid, p_write boolean default false, p_owner boolean default false)
-returns text language plpgsql stable security definer set search_path = '' as $$
-declare membership text := homeworker.role_for(p_board);
+create or replace function homeworker.check_board(p_board uuid) returns void
+language plpgsql stable set search_path = '' as $$
 begin
-  if membership is null or (p_owner and membership<>'owner') or (p_write and membership='viewer') then
+  if p_board is null or p_board is distinct from homeworker.public_board_id() then
     raise exception 'HW_ACCESS' using errcode='42501';
   end if;
-  return membership;
 end $$;
 
-create or replace function homeworker.actor(p_board uuid) returns text
+create or replace function public.hw_board_info() returns jsonb
 language sql stable security definer set search_path = '' as $$
-  select case role when 'owner' then 'Opiekun · '||alias else alias end
-  from public.hw_members where board_id=p_board and user_id=auth.uid();
+  select jsonb_build_object('id',id,'revision',revision) from public.hw_boards where id=homeworker.public_board_id();
 $$;
+
+create or replace function homeworker.social(p_entry uuid,p_voter uuid) returns jsonb
+language sql stable set search_path = '' as $$
+  select jsonb_build_object(
+    'upvotes',count(*) filter (where v.vote=1),
+    'downvotes',count(*) filter (where v.vote=-1),
+    'my_vote',coalesce(max(v.vote) filter (where v.voter=p_voter),0),
+    'comment_count',(select count(*) from public.hw_comments c where c.assignment_id=p_entry and not c.deleted))
+  from public.hw_votes v where v.assignment_id=p_entry;
+$$;
+
+create or replace function homeworker.entry_json(a public.hw_assignments,p_voter uuid) returns jsonb
+language sql stable set search_path = '' as $$
+  select (to_jsonb(a)-'actor') || homeworker.social(a.id,p_voter);
+$$;
+
+drop function if exists public.hw_list(uuid,text,date,date,date,text,text,text,text,integer,integer,text);
+drop function if exists public.hw_get_entry(uuid,uuid);
 
 create or replace function homeworker.bump(p_board uuid) returns void
 language sql security definer set search_path = '' as $$
   update public.hw_boards set revision=revision+1 where id=p_board;
 $$;
 
-create or replace function public.hw_list_boards() returns jsonb
-language sql stable security definer set search_path = '' as $$
-  select coalesce(jsonb_agg(to_jsonb(b)||jsonb_build_object('role',m.role,'alias',m.alias) order by b.name),'[]')
-  from public.hw_members m join public.hw_boards b on b.id=m.board_id where m.user_id=auth.uid();
-$$;
-create or replace function public.hw_board_info(p_board uuid) returns jsonb
-language plpgsql stable security definer set search_path = '' as $$
-begin
-  perform homeworker.check_role(p_board);
-  return (select to_jsonb(b)||jsonb_build_object('role',m.role,'alias',m.alias)
-    from public.hw_boards b join public.hw_members m on m.board_id=b.id
-    where b.id=p_board and m.user_id=auth.uid());
-end $$;
-
-create or replace function public.hw_create_board(p_name text) returns jsonb
-language plpgsql security definer set search_path = '' as $$
-declare board uuid;
-begin
-  if auth.uid() is null then raise exception 'HW_ACCESS' using errcode='42501'; end if;
-  perform pg_advisory_xact_lock(hashtextextended(auth.uid()::text,0));
-  if (select count(*) from public.hw_members where user_id=auth.uid() and role='owner') >= 12 then
-    raise exception 'HW_LIMIT';
-  end if;
-  insert into public.hw_boards(name) values (btrim(p_name)) returning id into board;
-  insert into public.hw_members(board_id,user_id,role) values (board,auth.uid(),'owner');
-  return public.hw_board_info(board);
-end $$;
-
-create or replace function public.hw_join(p_token text) returns jsonb
-language plpgsql security definer set search_path = '' as $$
-declare invite public.hw_invites;
-begin
-  if auth.uid() is null then raise exception 'HW_ACCESS' using errcode='42501'; end if;
-  if p_token is null or p_token !~ '^[0-9a-f]{64}$' then raise exception 'HW_INVITE'; end if;
-  select * into invite from public.hw_invites
-    where token_hash=sha256(convert_to(p_token,'UTF8')) and not revoked and expires_at>now() for update;
-  if not found then raise exception 'HW_INVITE'; end if;
-  if exists (select 1 from public.hw_members m where m.board_id=invite.board_id and m.user_id=auth.uid()
-    and (m.role='owner' or m.role=invite.role or (m.role='editor' and invite.role='viewer'))) then
-    return public.hw_board_info(invite.board_id);
-  end if;
-  if invite.remaining=0 then raise exception 'HW_INVITE'; end if;
-  if (select count(*) from public.hw_members where board_id=invite.board_id)>=150 and
-    not exists (select 1 from public.hw_members where board_id=invite.board_id and user_id=auth.uid()) then
-    raise exception 'HW_LIMIT';
-  end if;
-  insert into public.hw_members as m(board_id,user_id,role)
-    values(invite.board_id,auth.uid(),invite.role)
-    on conflict(board_id,user_id) do update set role=excluded.role
-    where m.role<>'owner' and (excluded.role='owner' or m.role='viewer');
-  update public.hw_invites set remaining=remaining-1 where id=invite.id;
-  perform homeworker.bump(invite.board_id);
-  return public.hw_board_info(invite.board_id);
-end $$;
-
-create or replace function public.hw_invite(p_board uuid, p_role text) returns jsonb
-language plpgsql security definer set search_path = '' as $$
-declare token text := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
-declare invite public.hw_invites;
-begin
-  perform homeworker.check_role(p_board,true,true);
-  perform pg_advisory_xact_lock(hashtextextended(p_board::text,1));
-  if (select count(*) from public.hw_invites where board_id=p_board and created_at>now()-interval '1 day')>=25 then
-    raise exception 'HW_LIMIT';
-  end if;
-  insert into public.hw_invites(board_id,token_hash,role,expires_at,remaining)
-    values(p_board,sha256(convert_to(token,'UTF8')),p_role,now()+interval '7 days',case when p_role='owner' then 1 else 60 end)
-    returning * into invite;
-  return jsonb_build_object('token',token,'id',invite.id,'role',invite.role,'expires_at',invite.expires_at);
-end $$;
-
-create or replace function public.hw_manage(p_board uuid, p_action text, p_id uuid default null,
-  p_name text default null, p_retention integer default null) returns jsonb
-language plpgsql security definer set search_path = '' as $$
-begin
-  perform homeworker.check_role(p_board,true,true);
-  case p_action
-    when 'revoke' then update public.hw_invites set revoked=true where board_id=p_board and id=p_id;
-    when 'remove' then delete from public.hw_members where board_id=p_board and user_id=p_id and user_id<>auth.uid();
-    when 'resolve' then update public.hw_reports set resolved=true where board_id=p_board and id=p_id;
-    when 'settings' then update public.hw_boards set name=btrim(p_name),retention_days=p_retention where id=p_board;
-    else raise exception 'HW_INVALID';
-  end case;
-  perform homeworker.bump(p_board);
-  return public.hw_board_info(p_board);
-end $$;
-
-create or replace function public.hw_settings(p_board uuid) returns jsonb
-language plpgsql stable security definer set search_path = '' as $$
-begin
-  perform homeworker.check_role(p_board,true,true);
-  return jsonb_build_object(
-    'invites',(select coalesce(jsonb_agg(to_jsonb(i)-'token_hash' order by i.created_at desc),'[]')
-      from (select * from public.hw_invites where board_id=p_board and not revoked and expires_at>now() limit 100) i),
-    'members',(select coalesce(jsonb_agg(to_jsonb(m) || jsonb_build_object('self',m.user_id=auth.uid())
-      order by m.joined_at),'[]') from public.hw_members m where m.board_id=p_board),
-    'reports',(select coalesce(jsonb_agg(to_jsonb(r)-'reporter' || jsonb_build_object('title',a.title)
-      order by r.created_at desc),'[]') from public.hw_reports r join public.hw_assignments a on a.id=r.assignment_id
-      where r.board_id=p_board and not r.resolved),
-    'expired',(select count(*) from public.hw_assignments a join public.hw_boards b on b.id=a.board_id
-      where a.board_id=p_board and a.deleted and a.deleted_at<now()-make_interval(days=>b.retention_days)),
-    'cleanup',(select count(*) from public.hw_cleanup where board_id=p_board)
-  );
-end $$;
-
 create or replace function public.hw_list(p_board uuid, p_view text, p_day date, p_from date default null,
   p_to date default null, p_subject text default null, p_kind text default null, p_certainty text default null,
-  p_q text default null, p_offset integer default 0, p_limit integer default 40, p_scope text default null) returns jsonb
+  p_q text default null, p_offset integer default 0, p_limit integer default 40, p_scope text default null, p_voter uuid default null) returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
-declare membership text := homeworker.check_role(p_board);
 declare words text[] := string_to_array(nullif(homeworker.fold(left(p_q,160)),''),' ');
 declare scope_from date := case p_scope when 'today' then p_day when 'tomorrow' then p_day+1 when 'week' then p_day end;
 declare scope_to date := case p_scope when 'today' then p_day when 'tomorrow' then p_day+1
   when 'week' then p_day+(7-extract(isodow from p_day)::integer) end;
 begin
+  perform homeworker.check_board(p_board);
   if p_view not in ('active','archive','deleted','calendar','search') then raise exception 'HW_INVALID'; end if;
-  return (select coalesce(jsonb_agg(to_jsonb(query)),'[]') from (
-    select a.* from public.hw_assignments a where a.board_id=p_board
-    and ((p_view='deleted' and a.deleted and membership<>'viewer') or (p_view<>'deleted' and not a.deleted))
+  return (select coalesce(jsonb_agg(homeworker.entry_json(query.entry,p_voter)),'[]') from (
+    select a as entry from public.hw_assignments a where a.board_id=p_board
+    and a.deleted=(p_view='deleted')
     and case p_view
-      when 'active' then (a.status='open' and a.actionable)
+      when 'active' then (a.status='open' and a.actionable and a.kind not in ('quiz','test'))
         or greatest(a.due_end,a.event_on)>=p_day or a.updated_at >= (p_day-7)::timestamp at time zone 'Europe/Warsaw'
       when 'archive' then greatest(a.due_end,a.event_on)<p_day
-        or (not a.actionable and a.event_on is null and a.due_end is null and a.updated_at < (p_day-7)::timestamp at time zone 'Europe/Warsaw')
+        or ((not a.actionable or a.kind in ('quiz','test')) and a.event_on is null and a.due_end is null and a.updated_at < (p_day-7)::timestamp at time zone 'Europe/Warsaw')
         or a.status='cancelled'
       else true end
     and (p_subject is null or a.subject=p_subject)
@@ -351,26 +277,25 @@ begin
           when 'change' then 'zmiana zajęć' else 'wpis' end,
         case a.certainty when 'confirmed' then 'potwierdzone' when 'likely' then 'zapowiedź' else 'do potwierdzenia' end)),token)=0)
     order by case when p_view in ('archive','deleted','search') then a.updated_at end desc,
-      case when p_view='active' and (not a.actionable or a.status='cancelled') then 1 else 0 end,
+      case when p_view='active' and ((not a.actionable or a.kind in ('quiz','test')) or a.status='cancelled') then 1 else 0 end,
       coalesce(a.due_start,a.event_on) nulls last,a.id
     limit least(greatest(p_limit,1),250) offset greatest(p_offset,0)
   ) query);
 end $$;
 
-create or replace function public.hw_get_entry(p_board uuid, p_entry uuid) returns jsonb
+create or replace function public.hw_get_entry(p_board uuid, p_entry uuid, p_voter uuid default null) returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
-declare membership text := homeworker.check_role(p_board);
 begin
-  return (select to_jsonb(a) from public.hw_assignments a where a.board_id=p_board and a.id=p_entry
-    and (not a.deleted or membership<>'viewer'));
+  perform homeworker.check_board(p_board);
+  return (select homeworker.entry_json(a,p_voter) from public.hw_assignments a where a.board_id=p_board and a.id=p_entry);
 end $$;
 
 create or replace function public.hw_versions(p_board uuid, p_entry uuid, p_before bigint default null) returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
 begin
-  perform homeworker.check_role(p_board,true);
+  perform homeworker.check_board(p_board);
   return (select coalesce(jsonb_agg(to_jsonb(query) order by query.id desc),'[]') from (
-    select h.id,h.assignment_id,h.changed_at,h.snapshot,h.actor
+    select h.id,h.assignment_id,h.changed_at,h.snapshot-'actor' as snapshot
     from public.hw_history h join public.hw_assignments a on a.id=h.assignment_id
     where h.assignment_id=p_entry and a.board_id=p_board and (p_before is null or h.id<p_before)
     order by h.id desc limit 25) query);
@@ -378,12 +303,12 @@ end $$;
 
 create or replace function public.hw_activity(p_board uuid, p_before bigint default null) returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
-declare membership text := homeworker.check_role(p_board);
 begin
+  perform homeworker.check_board(p_board);
   return (select coalesce(jsonb_agg(to_jsonb(query) order by query.id desc),'[]') from (
-    select c.id,c.assignment_id,c.code,c.actor,c.changed_at,a.title,a.subject,a.due_start,a.due_end,a.date_mode
+    select c.id,c.assignment_id,c.code,c.changed_at,a.title,a.subject,a.due_start,a.due_end,a.date_mode
     from public.hw_changes c join public.hw_assignments a on a.id=c.assignment_id
-    where c.board_id=p_board and (not a.deleted or membership<>'viewer') and (p_before is null or c.id<p_before)
+    where c.board_id=p_board and (p_before is null or c.id<p_before)
     order by c.id desc limit 30) query);
 end $$;
 
@@ -392,7 +317,7 @@ language plpgsql security definer set search_path = '' as $$
 declare change_code text := 'added';
 begin
   if new.board_id is null then return new; end if;
-  new.actor := coalesce(homeworker.actor(new.board_id),new.actor,'Migracja');
+  new.actor := 'Anonim';
   new.updated_at := clock_timestamp();
   if tg_op='UPDATE' and old.board_id is not null then
     insert into public.hw_history(assignment_id,changed_at,snapshot,actor)
@@ -434,7 +359,7 @@ begin
   if p_request is null then raise exception 'HW_INVALID'; end if;
   perform pg_advisory_xact_lock(hashtextextended(p_board::text||p_request::text,2));
   if exists (select 1 from public.hw_receipts where board_id=p_board and request_id=p_request
-    and (user_id<>auth.uid() or entry_id<>p_entry)) then raise exception 'HW_INVALID'; end if;
+    and entry_id<>p_entry) then raise exception 'HW_INVALID'; end if;
   return (select jsonb_build_object('state','ok','entry',to_jsonb(a)) from public.hw_receipts r
     join public.hw_assignments a on a.id=r.entry_id where r.board_id=p_board and r.request_id=p_request);
 end $$;
@@ -442,8 +367,8 @@ end $$;
 create or replace function homeworker.receipt(p_board uuid,p_request uuid,p_entry public.hw_assignments) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
-  insert into public.hw_receipts(board_id,request_id,entry_id,user_id,revision)
-    values(p_board,p_request,p_entry.id,auth.uid(),p_entry.revision);
+  insert into public.hw_receipts(board_id,request_id,entry_id,revision)
+    values(p_board,p_request,p_entry.id,p_entry.revision);
   return jsonb_build_object('state','ok','entry',to_jsonb(p_entry));
 end $$;
 
@@ -458,7 +383,7 @@ declare attachment jsonb;
 declare candidate uuid;
 declare repeats integer := greatest(least(coalesce(p_repeat,1),12),1);
 begin
-  perform homeworker.check_role(p_board,true);
+  perform homeworker.check_board(p_board);
   cached:=homeworker.once(p_board,p_entry,p_request);
   if cached is not null then return cached; end if;
   perform pg_advisory_xact_lock(hashtextextended(p_board::text,3));
@@ -471,6 +396,7 @@ begin
     return jsonb_build_object('state','conflict','entry',to_jsonb(old_entry));
   end if;
   proposed := jsonb_populate_record(null::public.hw_assignments,p_data);
+  if proposed.kind in ('quiz','test') then proposed.actionable:=false; end if;
   if proposed.subject is null or not proposed.subject=any(homeworker.subjects())
     or proposed.title is null or char_length(btrim(proposed.title)) not between 1 and 180
     or proposed.due_start not between date '1900-01-01' and date '9998-12-31'
@@ -507,7 +433,8 @@ begin
       select id into candidate from public.hw_assignments
       where board_id=p_board and not deleted and subject=proposed.subject
         and homeworker.fold(title)=homeworker.fold(proposed.title)
-        and due_start is not distinct from proposed.due_start and event_on is not distinct from proposed.event_on limit 1;
+        and due_start is not distinct from proposed.due_start and due_end is not distinct from proposed.due_end
+        and event_on is not distinct from proposed.event_on limit 1;
       if found then return jsonb_build_object('state','duplicate','entry',public.hw_get_entry(p_board,candidate)); end if;
     end if;
     if proposed.date_mode<>'exact' or proposed.due_end > date '9998-10-01' then repeats:=1; end if;
@@ -538,7 +465,7 @@ returns jsonb language plpgsql security definer set search_path = '' as $$
 declare entry public.hw_assignments;
 declare cached jsonb;
 begin
-  perform homeworker.check_role(p_board,true);
+  perform homeworker.check_board(p_board);
   cached:=homeworker.once(p_board,p_entry,p_request);
   if cached is not null then return cached; end if;
   select * into entry from public.hw_assignments where board_id=p_board and id=p_entry for update;
@@ -557,7 +484,7 @@ declare entry public.hw_assignments;
 declare prior public.hw_assignments;
 declare cached jsonb;
 begin
-  perform homeworker.check_role(p_board,true);
+  perform homeworker.check_board(p_board);
   cached:=homeworker.once(p_board,p_entry,p_request);
   if cached is not null then return cached; end if;
   select * into entry from public.hw_assignments where board_id=p_board and id=p_entry for update;
@@ -570,223 +497,150 @@ begin
   update public.hw_assignments a set subject=coalesce(homeworker.legacy_subject(prior.subject),entry.subject),
     legacy_subject=coalesce(prior.legacy_subject,entry.legacy_subject),kind=prior.kind,title=prior.title,
     description=prior.description,certainty=prior.certainty,date_mode=prior.date_mode,due_start=prior.due_start,
-    due_end=prior.due_end,actionable=coalesce(prior.actionable,true),status=coalesce(prior.status,'open'),
+    due_end=prior.due_end,actionable=(coalesce(prior.actionable,true) and prior.kind not in ('quiz','test')),status=coalesce(prior.status,'open'),
     event_on=prior.event_on,event_time=prior.event_time,url=prior.url,attachments=coalesce(prior.attachments,'[]'),
     photos=prior.photos,checkpoints=coalesce(prior.checkpoints,'[]') where a.id=p_entry and a.board_id=p_board returning a.* into entry;
   perform set_config('homeworker.change','',true);
   return homeworker.receipt(p_board,p_request,entry);
 end $$;
 
-create or replace function public.hw_schedule_list(p_board uuid) returns jsonb
+create or replace function homeworker.check_thread(p_board uuid,p_entry uuid) returns void
+language plpgsql set search_path = '' as $$
+begin
+  perform homeworker.check_board(p_board);
+  perform 1 from public.hw_assignments where id=p_entry and board_id=p_board and not deleted for share;
+  if not found then raise exception 'HW_ACCESS' using errcode='42501'; end if;
+end $$;
+
+create or replace function public.hw_list_comments(p_board uuid,p_entry uuid,p_before bigint default null) returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
 begin
-  perform homeworker.check_role(p_board);
-  return (select coalesce(jsonb_agg(to_jsonb(s) order by s.weekday,s.start_time),'[]')
-    from public.hw_schedule s where s.board_id=p_board);
+  perform homeworker.check_board(p_board);
+  return (select coalesce(jsonb_agg(to_jsonb(c) order by c.id desc),'[]') from (
+    select h.id,h.body,h.created_at from public.hw_comments h
+    join public.hw_assignments a on a.id=h.assignment_id
+    where a.board_id=p_board and a.id=p_entry and not a.deleted and not h.deleted
+      and (p_before is null or h.id<p_before)
+    order by h.id desc limit 25) c);
 end $$;
-create or replace function public.hw_schedule_change(p_board uuid,p_slot uuid,p_data jsonb default null) returns jsonb
+
+create or replace function public.hw_add_comment(p_board uuid,p_entry uuid,p_request uuid,p_body text) returns jsonb
 language plpgsql security definer set search_path = '' as $$
-declare slot public.hw_schedule;
+declare posted public.hw_comments;
+declare body_text text := regexp_replace(coalesce(p_body,''),'^[[:space:]]+|[[:space:]]+$','','g');
 begin
-  perform homeworker.check_role(p_board,true);
-  if p_data is null then delete from public.hw_schedule where board_id=p_board and id=p_slot;
-  else
-    slot:=jsonb_populate_record(null::public.hw_schedule,p_data);
-    if not exists(select 1 from public.hw_schedule where board_id=p_board and id=p_slot)
-      and (select count(*) from public.hw_schedule where board_id=p_board)>=70 then raise exception 'HW_LIMIT'; end if;
-    insert into public.hw_schedule as s(id,board_id,subject,weekday,start_time,end_time,place)
-      values(p_slot,p_board,slot.subject,slot.weekday,slot.start_time,slot.end_time,coalesce(slot.place,''))
-      on conflict(id) do update set subject=excluded.subject,weekday=excluded.weekday,start_time=excluded.start_time,
-        end_time=excluded.end_time,place=excluded.place where s.board_id=p_board;
+  perform homeworker.check_thread(p_board,p_entry);
+  if p_request is null or char_length(body_text) not between 1 and 1000 then
+    raise exception 'HW_INVALID';
   end if;
-  perform homeworker.bump(p_board);
-  return public.hw_schedule_list(p_board);
+  insert into public.hw_comments(assignment_id,request_id,body) values(p_entry,p_request,body_text)
+    on conflict(request_id) do nothing returning * into posted;
+  if found then perform homeworker.bump(p_board);
+  else
+    select * into posted from public.hw_comments where request_id=p_request and assignment_id=p_entry;
+    if not found then raise exception 'HW_INVALID'; end if;
+  end if;
+  return to_jsonb(posted)-'request_id'-'assignment_id';
 end $$;
 
-create or replace function public.hw_report(p_board uuid,p_entry uuid,p_reason text) returns void
+create or replace function public.hw_delete_comment(p_board uuid,p_entry uuid,p_comment bigint) returns void
 language plpgsql security definer set search_path = '' as $$
 begin
-  perform homeworker.check_role(p_board);
-  if public.hw_get_entry(p_board,p_entry) is null then raise exception 'HW_ACCESS' using errcode='42501'; end if;
-  if (select count(*) from public.hw_reports where board_id=p_board and reporter=auth.uid() and
-    created_at>now()-interval '1 day')>=10 then raise exception 'HW_LIMIT'; end if;
-  insert into public.hw_reports(board_id,assignment_id,reporter,reason) values(p_board,p_entry,auth.uid(),btrim(p_reason));
+  perform homeworker.check_thread(p_board,p_entry);
+  update public.hw_comments set deleted=true where id=p_comment and assignment_id=p_entry and not deleted;
+  if found then perform homeworker.bump(p_board); end if;
 end $$;
 
--- Pending files are inaccessible to class members once an entry is purged.
--- The owner removes the actual bytes through the Storage API, then acknowledges the job.
-create or replace function public.hw_purge(p_board uuid,p_entry uuid default null,p_revision integer default null)
-returns jsonb language plpgsql security definer set search_path = '' as $$
-declare entry public.hw_assignments;
-declare count_deleted integer:=0;
-declare retention integer;
-declare old_photos text[];
-begin
-  perform homeworker.check_role(p_board,true,true);
-  perform pg_advisory_xact_lock(hashtextextended(p_board::text,3));
-  select retention_days into retention from public.hw_boards where id=p_board;
-  for entry in select * from public.hw_assignments where board_id=p_board and deleted and
-    (id=p_entry or (p_entry is null and deleted_at<now()-make_interval(days=>retention))) for update
-  loop
-    if p_entry is not null and entry.revision is distinct from p_revision then
-      return jsonb_build_object('state','conflict','entry',to_jsonb(entry));
-    end if;
-    select coalesce(array_agg(distinct name),'{}') into old_photos from (
-      select unnest(entry.photos) as name
-      union select jsonb_array_elements_text(h.snapshot->'photos') from public.hw_history h where h.assignment_id=entry.id
-    ) names;
-    insert into public.hw_cleanup(board_id,bucket,path)
-      select p_board,'hw-private',name from storage.objects
-      where bucket_id='hw-private' and name like p_board||'/'||entry.id||'/%'
-      on conflict do nothing;
-    delete from public.hw_assignments where id=entry.id and board_id=p_board;
-    insert into public.hw_removed_entries(board_id,entry_id) values(p_board,entry.id) on conflict do nothing;
-    insert into public.hw_cleanup(board_id,bucket,path)
-      select p_board,'hw-photos',name from storage.objects obj
-      where bucket_id='hw-photos' and name=any(old_photos)
-        and not exists(select 1 from public.hw_assignments a where a.photos @> array[obj.name])
-        and not exists(select 1 from public.hw_history h where h.snapshot->'photos' ? obj.name)
-      on conflict do nothing;
-    count_deleted:=count_deleted+1;
-  end loop;
-  if count_deleted>0 then perform homeworker.bump(p_board); end if;
-  return jsonb_build_object('state','ok','count',count_deleted);
-end $$;
-
-create or replace function public.hw_pending_cleanup(p_board uuid) returns jsonb
-language plpgsql stable security definer set search_path = '' as $$
-begin
-  perform homeworker.check_role(p_board,true,true);
-  return (select coalesce(jsonb_agg(to_jsonb(c)),'[]') from public.hw_cleanup c where board_id=p_board);
-end $$;
-create or replace function public.hw_collect_unused(p_board uuid) returns void
+create or replace function public.hw_vote(p_board uuid,p_entry uuid,p_voter uuid,p_vote integer) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
-  perform homeworker.check_role(p_board,true,true);
-  perform pg_advisory_xact_lock(hashtextextended(p_board::text,3));
-  insert into public.hw_cleanup(board_id,bucket,path)
-    select p_board,obj.bucket_id,obj.name from storage.objects obj
-    where obj.bucket_id='hw-private' and obj.name like p_board::text||'/%'
-      and obj.created_at < now()-interval '3 days'
-      and not exists(select 1 from public.hw_assignments a where a.board_id=p_board
-        and a.attachments @> jsonb_build_array(jsonb_build_object('path',obj.name)))
-      and not exists(select 1 from public.hw_history h join public.hw_assignments a on a.id=h.assignment_id
-        where a.board_id=p_board and h.snapshot->'attachments' @> jsonb_build_array(jsonb_build_object('path',obj.name)))
-    on conflict do nothing;
-end $$;
-create or replace function public.hw_ack_cleanup(p_board uuid) returns void
-language plpgsql security definer set search_path = '' as $$
-begin
-  perform homeworker.check_role(p_board,true,true);
-  delete from public.hw_cleanup c where board_id=p_board
-    and not exists(select 1 from storage.objects o where o.bucket_id=c.bucket and o.name=c.path);
+  perform homeworker.check_thread(p_board,p_entry);
+  if p_voter is null or p_vote is null or p_vote not in (-1,0,1) then raise exception 'HW_INVALID'; end if;
+  if p_vote=0 then
+    delete from public.hw_votes where assignment_id=p_entry and voter=p_voter;
+  else
+    insert into public.hw_votes as v(assignment_id,voter,vote) values(p_entry,p_voter,p_vote)
+      on conflict (assignment_id,voter) do update set vote=excluded.vote where v.vote<>excluded.vote;
+  end if;
+  if found then perform homeworker.bump(p_board); end if;
+  return homeworker.social(p_entry,p_voter);
 end $$;
 
-create or replace function public.hw_export(p_board uuid) returns jsonb
-language plpgsql stable security definer set search_path = '' as $$
-begin
-  perform homeworker.check_role(p_board,true,true);
-  return jsonb_build_object('format','homeworker-2','board',public.hw_board_info(p_board),
-    'entries',(select coalesce(jsonb_agg(to_jsonb(a) order by created_at),'[]') from public.hw_assignments a where board_id=p_board),
-    'history',(select coalesce(jsonb_agg(to_jsonb(h) order by h.id),'[]') from public.hw_history h
-      join public.hw_assignments a on a.id=h.assignment_id where a.board_id=p_board),
-    'schedule',public.hw_schedule_list(p_board));
-end $$;
-
-create or replace function public.hw_adopt_legacy(p_board uuid) returns integer
-language plpgsql security definer set search_path = '' as $$
-declare adopted integer;
-begin
-  if not exists(select 1 from public.hw_boards where id=p_board) then raise exception 'HW_INVALID'; end if;
-  update public.hw_assignments set board_id=p_board where board_id is null;
-  get diagnostics adopted = row_count;
-  return adopted;
-end $$;
-
+-- Existing object names stay in place. The anonymous API can read media referenced by the open board.
 insert into storage.buckets(id,name,public,file_size_limit,allowed_mime_types)
 values ('hw-photos','hw-photos',false,2097152,array['image/jpeg']),
        ('hw-private','hw-private',false,10485760,array['image/jpeg','application/pdf'])
 on conflict (id) do update set public=false,file_size_limit=excluded.file_size_limit,allowed_mime_types=excluded.allowed_mime_types;
-drop policy if exists hw_upload_photo on storage.objects;
 
 create or replace function public.hw_storage_can(p_bucket text,p_path text,p_operation text) returns boolean
 language plpgsql stable security definer set search_path = '' as $$
-declare board uuid;
-declare task uuid;
-declare member_role text;
+declare board uuid := homeworker.public_board_id();
+declare entry uuid;
 begin
-  if auth.uid() is null or p_bucket not in ('hw-private','hw-photos') then return false; end if;
-  if p_operation in ('select','delete') and exists(select 1 from public.hw_cleanup c
-    where c.path=p_path and c.bucket=p_bucket and homeworker.role_for(c.board_id)='owner') then return true; end if;
-  if p_bucket='hw-photos' then
-    if p_operation<>'select' then return false; end if;
-    return exists(select 1 from public.hw_assignments a where
-      (p_path=any(a.photos) and not a.deleted and homeworker.role_for(a.board_id) is not null)
-      or (homeworker.role_for(a.board_id) in ('owner','editor') and
-        (p_path=any(a.photos) or exists(select 1 from public.hw_history h
-          where h.assignment_id=a.id and h.snapshot->'photos' ? p_path))));
+  if board is null then return false; end if;
+  if p_bucket='hw-photos' and p_operation='select' then
+    return exists(select 1 from public.hw_assignments a where a.board_id=board and (
+      p_path=any(a.photos) or exists(select 1 from public.hw_history h
+        where h.assignment_id=a.id and h.snapshot->'photos' ? p_path)));
   end if;
-  if p_path !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/[0-9a-f-]{36}[.](jpg|pdf)$' then return false; end if;
-  board:=split_part(p_path,'/',1)::uuid;
-  task:=split_part(p_path,'/',2)::uuid;
-  member_role:=homeworker.role_for(board);
-  if member_role is null then return false; end if;
+  if p_bucket<>'hw-private' or p_path !~ ('^'||board||'/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/[0-9a-f-]{36}[.](jpg|pdf)$')
+    then return false; end if;
+  entry:=split_part(p_path,'/',2)::uuid;
   if p_operation='insert' then
-    return member_role in ('editor','owner') and not exists(select 1 from public.hw_assignments
-      where id=task and (board_id is distinct from board or deleted)) and
-      not exists(select 1 from public.hw_removed_entries where board_id=board and entry_id=task) and
-      not exists(select 1 from public.hw_cleanup where board_id=board and bucket=p_bucket and path=p_path) and
-      (select count(*) from storage.objects where bucket_id=p_bucket and name like board::text||'/%'
+    return not exists(select 1 from public.hw_assignments
+      where id=entry and (board_id is distinct from board or deleted))
+      and not exists(select 1 from public.hw_removed_entries where board_id=board and entry_id=entry)
+      and not exists(select 1 from public.hw_cleanup where board_id=board and bucket=p_bucket and path=p_path)
+      and (select count(*) from storage.objects where bucket_id=p_bucket and name like board::text||'/%'
         and created_at>now()-interval '1 hour')<120;
   end if;
   if p_operation='select' then
-    return exists(select 1 from public.hw_assignments a where a.id=task and a.board_id=board and (
-      (not a.deleted and a.attachments @> jsonb_build_array(jsonb_build_object('path',p_path))) or
-      (member_role<>'viewer' and (a.attachments @> jsonb_build_array(jsonb_build_object('path',p_path)) or
-        exists(select 1 from public.hw_history h where h.assignment_id=a.id and
-        h.snapshot->'attachments' @> jsonb_build_array(jsonb_build_object('path',p_path)))))));
+    return exists(select 1 from public.hw_assignments a where a.id=entry and a.board_id=board and (
+      a.attachments @> jsonb_build_array(jsonb_build_object('path',p_path))
+      or exists(select 1 from public.hw_history h where h.assignment_id=a.id and
+        h.snapshot->'attachments' @> jsonb_build_array(jsonb_build_object('path',p_path)))));
   end if;
   return false;
 end $$;
 
+drop policy if exists hw_upload_photo on storage.objects;
 drop policy if exists hw_asset_read on storage.objects;
 drop policy if exists hw_asset_write on storage.objects;
 drop policy if exists hw_asset_remove on storage.objects;
-create policy hw_asset_read on storage.objects for select to authenticated
-  using (bucket_id in ('hw-private','hw-photos') and public.hw_storage_can(bucket_id,name,'select'));
-create policy hw_asset_write on storage.objects for insert to authenticated
-  with check (bucket_id='hw-private' and public.hw_storage_can(bucket_id,name,'insert'));
-create policy hw_asset_remove on storage.objects for delete to authenticated
-  using (bucket_id in ('hw-private','hw-photos') and public.hw_storage_can(bucket_id,name,'delete'));
-
--- A permissive policy for another bucket must not grant access to Homeworker assets.
 drop policy if exists hw_asset_anon_guard on storage.objects;
 drop policy if exists hw_asset_select_guard on storage.objects;
 drop policy if exists hw_asset_insert_guard on storage.objects;
 drop policy if exists hw_asset_delete_guard on storage.objects;
 drop policy if exists hw_asset_update_guard on storage.objects;
-create policy hw_asset_anon_guard on storage.objects as restrictive for all to anon
-  using (bucket_id not in ('hw-private','hw-photos')) with check (bucket_id not in ('hw-private','hw-photos'));
-create policy hw_asset_select_guard on storage.objects as restrictive for select to authenticated
+create policy hw_asset_read on storage.objects for select to anon,authenticated
+  using (bucket_id in ('hw-private','hw-photos') and public.hw_storage_can(bucket_id,name,'select'));
+create policy hw_asset_write on storage.objects for insert to anon,authenticated
+  with check (bucket_id='hw-private' and public.hw_storage_can(bucket_id,name,'insert'));
+create policy hw_asset_select_guard on storage.objects as restrictive for select to anon,authenticated
   using (bucket_id not in ('hw-private','hw-photos') or public.hw_storage_can(bucket_id,name,'select'));
-create policy hw_asset_insert_guard on storage.objects as restrictive for insert to authenticated
+create policy hw_asset_insert_guard on storage.objects as restrictive for insert to anon,authenticated
   with check (bucket_id not in ('hw-private','hw-photos') or public.hw_storage_can(bucket_id,name,'insert'));
-create policy hw_asset_delete_guard on storage.objects as restrictive for delete to authenticated
-  using (bucket_id not in ('hw-private','hw-photos') or public.hw_storage_can(bucket_id,name,'delete'));
-create policy hw_asset_update_guard on storage.objects as restrictive for update to authenticated
+create policy hw_asset_delete_guard on storage.objects as restrictive for delete to anon,authenticated
+  using (bucket_id not in ('hw-private','hw-photos'));
+create policy hw_asset_update_guard on storage.objects as restrictive for update to anon,authenticated
   using (bucket_id not in ('hw-private','hw-photos')) with check (bucket_id not in ('hw-private','hw-photos'));
 
+-- Old invitation, role and timetable functions are retired, even on an upgraded database.
 do $$
-declare fn record;
+declare signature regprocedure;
 begin
-  for fn in select p.proname,p.oid::regprocedure as signature from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+  for signature in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid=p.pronamespace
     where n.nspname='public' and left(p.proname,3)='hw_' loop
-    execute format('revoke all on function %s from public,anon,authenticated',fn.signature);
-    if fn.proname not in ('hw_adopt_legacy','hw_before_update') then
-      execute format('grant execute on function %s to authenticated',fn.signature);
-    end if;
+    execute format('revoke all on function %s from public,anon,authenticated',signature);
   end loop;
 end $$;
+grant execute on function public.hw_board_info(),
+  public.hw_list(uuid,text,date,date,date,text,text,text,text,integer,integer,text,uuid),
+  public.hw_get_entry(uuid,uuid,uuid),public.hw_versions(uuid,uuid,bigint),public.hw_activity(uuid,bigint),
+  public.hw_save(uuid,uuid,uuid,integer,jsonb,integer,boolean),public.hw_trash(uuid,uuid,uuid,integer,boolean),
+  public.hw_restore(uuid,uuid,uuid,integer,bigint),public.hw_list_comments(uuid,uuid,bigint),
+  public.hw_add_comment(uuid,uuid,uuid,text),public.hw_delete_comment(uuid,uuid,bigint),public.hw_vote(uuid,uuid,uuid,integer),
+  public.hw_storage_can(text,text,text) to anon,authenticated;
 
 notify pgrst, 'reload schema';
 commit;

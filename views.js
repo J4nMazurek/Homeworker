@@ -1,5 +1,5 @@
-import {ACTIVITY, CHANGE, CONFIDENCE, GROUP_LABEL, SUBJECTS, WEEKDAYS, WEEK_SHORT, arrange, cap, dateMatches,
-  dateStamp, dateText, dayLabel, detailsParts, editRole, fold, fullDate, monday, monthGrid, monthLabel, safeLink,
+import {ACTIVITY, CHANGE, CONFIDENCE, GROUP_LABEL, SUBJECTS, WEEKDAYS, WEEK_SHORT, arrange, canComplete, cap, dateMatches,
+  dateStamp, dateText, dayLabel, detailsParts, fold, fullDate, isAssessment, isDateRange, monday, monthGrid, monthLabel, safeLink,
   shift, shortDate, today, validDay} from './model.js';
 
 const paths = {
@@ -11,9 +11,12 @@ const paths = {
   archive: '<rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v12h14V8M10 12h4"/>',
   notes: '<path d="M4 19V5a2 2 0 0 1 2-2h14v16H6a2 2 0 0 0 0 4h14M8 7h8M8 11h6"/>',
   search: '<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>',
+  upvote: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
+  downvote: '<path d="M12 5v14m-6-6 6 6 6-6"/>',
+  comment: '<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.7-3.1a7.5 7.5 0 1 1 13.3-4.4Z"/>',
+  send: '<path d="M12 19V5m-5 5 5-5 5 5"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   left: '<path d="m15 6-6 6 6 6"/>', right: '<path d="m9 6 6 6-6 6"/>', down: '<path d="m6 9 6 6 6-6"/>',
-  chevrons: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
   history: '<path d="M3 12a9 9 0 1 1 3 7M3 4v8h8M12 8v5l3 2"/>',
   check: '<path d="m4 12 5 5 11-11"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>',
@@ -28,8 +31,6 @@ const paths = {
   external: '<path d="M13 5h6v6m0-6-9 9m7-1v6H5V7h6"/>',
   edit: '<path d="m14 5 5 5M4 20l5-1L21 7l-4-4L5 15z"/>',
   trash: '<path d="M3 6h18M9 6V3h6v3m4 0-1 14H6L5 6m5 4v6m4-6v6"/>',
-  flag: '<path d="M5 21V4m0 1c5-5 9 5 14 0v10c-5 5-9-5-14 0"/>',
-  lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
   alert: '<path d="M12 3 2 21h20zM12 9v5m0 3h.01"/>',
   inbox: '<path d="M3 13 6 5h12l3 8v6H3zm0 0h6l1 3h4l1-3h6"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
@@ -49,7 +50,6 @@ export function button(text, {action, go, value, id, key, glyph, style = 'quiet'
     data('id', id) + data('key', key) + control(label) + extra + '>' + (glyph ? icon(glyph) : '') + esc(text) + '</button>';
 }
 
-export const OPTION_EMPTY = '<option value="">Wybierz przedmiot</option>';
 export function options(items, selected, empty) {
   const pair = Array.isArray(items) ? items.map((item) => [item, cap(item)]) : Object.entries(items);
   return (empty ? '<option value="">' + esc(empty) + '</option>' : '') + pair.map(([value, name]) =>
@@ -58,56 +58,53 @@ export function options(items, selected, empty) {
 
 export const VIEWS = {
   home: 'Zadania', calendar: 'Kalendarz', agenda: 'Kalendarz', subjects: 'Przedmioty', subject: 'Przedmiot',
-  changes: 'Ostatnie zmiany', archive: 'Archiwum', schedule: 'Plan lekcji', search: 'Szukaj', entry: 'Wpis',
+  changes: 'Ostatnie zmiany', archive: 'Archiwum', search: 'Szukaj', entry: 'Wpis',
 };
 
 export function routeLink(board, route) {
   const url = new URL(location.pathname, location.origin);
   if (board === 'demo') url.searchParams.set('demo', '1');
-  else if (board) url.searchParams.set('board', board);
   if (route.view !== 'home') url.searchParams.set('view', route.view);
   for (const [field, param] of [['id', 'entry'], ['date', 'date'], ['subject', 'subject'], ['tab', 'tab']]) {
     if (route[field]) url.searchParams.set(param, route[field]);
   }
+  if (route.reply) url.searchParams.set('comments','1');
   return url.href;
 }
 
 export function nav(state) {
   const current = ({agenda: 'calendar', subject: 'subjects'})[state.route.view] ?? state.route.view;
-  const active = (view) => view === current ? ' aria-current="page"' : '';
-  const desktop = [['home','home'], ['calendar','calendar'], ['subjects','subjects'], ['changes','history'],
-    ['archive','archive'], ['schedule','list']].map(([view, glyph]) =>
-    button(VIEWS[view], {go: view, glyph, style: 'nav-link', key: 'rail-' + view, extra: active(view)})).join('');
-  const mobile = [['home','home'], ['calendar','calendar'], ['add','plus'], ['subjects','subjects'], ['more','more']].map(([view, glyph]) => {
-    const special = ['add','more'].includes(view);
-    if (view === 'add' && !editRole(state.board?.role)) return button('', {go: 'changes', glyph: 'history', key: 'nav-changes',
-      style: 'mobile-link', label: 'Ostatnie zmiany', extra: active('changes')}).replace('</button>', '<span>Zmiany</span></button>');
-    const extra = active(view === 'more' && ['archive','schedule','changes'].includes(current) ? current : view);
-    return '<button type="button" class="mobile-link' + (view === 'add' ? ' add-link' : '') + '"' +
-      data(special ? 'action' : 'go', view) + data('key', 'nav-' + view) + extra +
-      (special && view === 'more' ? ' aria-haspopup="dialog"' : '') + '><span class="nav-glyph">' + icon(glyph) + '</span>' +
-      esc(view === 'add' ? 'Dodaj' : view === 'more' ? 'Więcej' : VIEWS[view]) + '</button>';
-  }).join('');
+  const active = (view) => view === current || (view === 'more' && ['archive','changes'].includes(current)) ? ' aria-current="page"' : '';
+  const items = [['home','home'],['calendar','calendar'],['subjects','subjects'],['more','more']];
+  const desktop = items.map(([view,glyph]) => button(view === 'more' ? 'Więcej' : VIEWS[view],
+    {go:view === 'more' ? undefined : view, action:view === 'more' ? view : undefined, glyph,
+      style:'desktop-link',key:'desktop-' + view,extra:active(view)+(view === 'more' ? ' aria-haspopup="dialog"' : '')})).join('');
+  const mobile = '<div class="mobile-dock glass">' + items.map(([view,glyph]) => {
+    return '<button type="button" class="mobile-link"' + data(view === 'more' ? 'action' : 'go',view) +
+      data('key','nav-' + view) + active(view) + (view === 'more' ? ' aria-haspopup="dialog"' : '') +
+      '><span class="nav-glyph">' + icon(glyph) + '</span>' + esc(view === 'more' ? 'Więcej' : VIEWS[view]) + '</button>';
+  }).join('') + '</div>' + button('', {action:'add',glyph:'plus',style:'primary mobile-add glass',key:'nav-add',
+    label:'Dodaj wpis',extra:state.board ? '' : ' disabled'});
   return {desktop, mobile};
 }
 
 export function heading(state) {
-  const {route, board, entry} = state;
+  const {route, entry} = state;
   const type = route.view;
-  const write = editRole(board?.role);
   const day = today();
   const title = type === 'subject' ? cap(route.subject) : type === 'entry' ? entry?.title || 'Wpis' : VIEWS[type];
-  const sub = type === 'home' ? dayLabel(day) : type === 'entry' ?
-    cap(entry?.subject) || entry?.legacy_subject || '' : '';
+  const sub = type === 'home' ? dayLabel(day) : type === 'entry' && entry ?
+    [cap(entry.subject) || entry.legacy_subject, entry.kind === 'other' ? '' : ACTIVITY[entry.kind]].filter(Boolean).join(' · ') : '';
   let action = '';
   if (type === 'entry' && entry) action = button('', {action:'entry-menu', id:entry.id, glyph:'more',
     style:'icon-button', label:'Opcje wpisu ' + entry.title, key:'detail-menu', extra:' aria-haspopup="dialog"'});
   if (type === 'subject') action = button('Ulubiony',
     {action: 'favorite', value: route.subject, glyph: 'star', style: 'chip', key: 'favorite', extra:
       ' aria-pressed="' + state.prefs.favorites.includes(route.subject) + '"'});
-  if (type === 'schedule' && write) action = button('Dodaj lekcję', {action: 'slot', glyph:'plus', key:'add-slot'});
-  return '<div class="page-heading"><div>' + (sub ? '<p class="eyebrow">' + esc(sub) + '</p>' : '') +
-    '<h1>' + esc(title) + '</h1></div>' + action + '</div>';
+  if (type === 'home' && state.repo?.demo) action = '<span class="demo-label" title="Wpisy zapisywane lokalnie">Demo</span>';
+  return '<div class="page-heading' + (type === 'entry' ? ' detail-heading' : '') + '"><div>' +
+    (sub ? '<p class="eyebrow">' + esc(sub) + '</p>' : '') +
+    '<h1 id="page-title">' + esc(title) + '</h1></div>' + action + '</div>';
 }
 
 function filterField(label, name, elements, selected, empty) {
@@ -126,7 +123,7 @@ export function filters(state) {
       button(state.allSubjects ? 'Tylko aktywne' : 'Wszystkie przedmioty', {action:'subjects-all', key:'all-subjects',
         extra:' aria-pressed="' + state.allSubjects + '"'}) + '</div>';
   }
-  if (page === 'schedule' || page === 'changes' || page === 'entry') return '';
+  if (page === 'changes' || page === 'entry') return '';
   if (page === 'calendar' || page === 'agenda') {
     return '<div class="tool-line"><div class="view-tabs" aria-label="Widok kalendarza">' +
       button('Miesiąc', {go:'calendar', value:route.date, style:'chip', key:'tab-calendar', extra:' aria-pressed="' + (page === 'calendar') + '"'}) +
@@ -140,12 +137,12 @@ export function filters(state) {
     esc(filter.q) + '" autocomplete="off"></label>' : '';
   let tabs = '';
   if (page === 'home') {
-    tabs = '<div class="view-tabs" aria-label="Zakres zadań">' + ['all','today','tomorrow'].map((value) =>
+    tabs = '<div class="view-tabs segmented" aria-label="Zakres zadań">' + ['all','today','tomorrow'].map((value) =>
       button(SCOPE[value], {action:'scope', value, key:'scope-' + value, style:'chip', extra:' aria-pressed="' + (filter.scope === value) + '"'})).join('') + '</div>';
   }
   if (page === 'archive') {
     tabs = '<div class="view-tabs" aria-label="Widok archiwum">' + [['archive','Minione'],['deleted','Kosz']]
-      .filter(([value]) => value !== 'deleted' || editRole(state.board.role)).map(([value,label]) =>
+      .map(([value,label]) =>
         button(label, {go:'archive', value, style:'chip', key:'tab-' + value, extra:' aria-pressed="' + ((route.tab || 'archive') === value) + '"'})).join('') + '</div>';
   }
   const badges = [...active, ...(page === 'home' && ['week','unknown'].includes(filter.scope) ? ['scope'] : [])].map((key) => {
@@ -155,8 +152,9 @@ export function filters(state) {
     return button(label, {action:'clear-filter', value:key, glyph:'close', style:'chip', key:'filter-' + key,
       label:'Usuń filtr ' + label});
   });
-  const open = '<div class="tool-line">' + tabs + button('Filtry' + (active.length ? ' (' + active.length + ')' : ''),
-    {action:'filter-toggle', glyph:'filter', key:'filter-toggle', extra:' aria-expanded="' + filterOpen + '" aria-controls="filters-fields"'}) + '</div>';
+  const open = '<div class="tool-line">' + tabs + button('Filtry',
+    {action:'filter-toggle', glyph:'filter', key:'filter-toggle', label:active.length ? 'Filtry (' + active.length + ' aktywne)' : '',
+      extra:' aria-expanded="' + filterOpen + '" aria-controls="filters-fields"'}) + '</div>';
   const filterForm = '<form id="filters-fields" class="filter-form"' + (filterOpen ? '' : ' hidden') + '><div class="filter-row">' +
     (page === 'subject' ? '' : filterField('Przedmiot','subject',SUBJECTS,filter.subject,'Wszystkie')) +
     filterField('Aktywność','kind',ACTIVITY,filter.kind,'Wszystkie') +
@@ -179,7 +177,6 @@ const EMPTY = {
   deleted: ['Kosz jest pusty', 'Usunięte przez klasę wpisy pojawią się tutaj.'],
   day: ['Brak wpisów tego dnia', 'Wybierz inny dzień lub dodaj wpis do planu.'],
   changes: ['Brak zmian', 'Nowe i zmienione wpisy pojawią się tutaj.'],
-  schedule: ['Brak planu lekcji', 'Zapisz lekcje, aby przy wpisie szybko wybrać termin następnych zajęć.'],
 };
 
 export function empty(title, note, action = '') {
@@ -194,15 +191,43 @@ function entryAnchor(state, entry, label = entry.title) {
     '" data-go="entry" data-id="' + esc(entry.id) + '" data-key="entry-' + esc(entry.id) + '">' + esc(label) + '</a>';
 }
 
+function commentsLabel(n) {
+  return n === 1 ? 'komentarz' : n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14) ? 'komentarze' : 'komentarzy';
+}
+
+function discussionLink(state, entry) {
+  const count = Number(entry.comment_count) || 0;
+  const label = count ? count + ' ' + commentsLabel(count) : 'Komentarze';
+  return '<a class="comment-link" href="' + esc(routeLink(state.board.id,{view:'entry',id:entry.id,reply:true})) +
+    '" data-go="entry" data-id="' + esc(entry.id) + '" data-jump="comments" data-key="comments-' + esc(entry.id) + '"' +
+    control(label + ' · ' + entry.title) + '>' + icon('comment') +
+    '<span>' + (count ? count + ' <span class="comment-label">' + commentsLabel(count) + '</span>' : label) +
+    '</span></a>';
+}
+
+function votes(entry, busy) {
+  const up = Number(entry.upvotes) || 0;
+  const down = Number(entry.downvotes) || 0;
+  const score = up-down;
+  const vote = (value, label, glyph, count) => button('', {action:'vote', id:entry.id, value, glyph,
+    style:'vote-button', key:'vote-' + value + '-' + entry.id, label:label + ' (' + count + ') · ' + entry.title,
+    extra:' aria-pressed="' + (entry.my_vote === value) + '"'});
+  return '<div class="vote-bar" role="group" aria-label="Głosy" aria-busy="' + busy + '" title="' + up + ' za, ' + down + ' przeciw">' +
+    vote(1,'Głos za','upvote',up) + '<span class="vote-score" aria-label="Wynik ' + score + '">' + score + '</span>' +
+    vote(-1,'Głos przeciw','downvote',down) + '</div>';
+}
+
 export function entryMeta(entry, done, group, detail = false) {
   const date = dateText(entry);
   const approximate = entry.date_mode === 'week';
+  const redundantDay = !detail && ['today','tomorrow'].includes(group) && entry.date_mode === 'exact' && date.startsWith(GROUP_LABEL[group]);
+  const showConfidence = entry.certainty !== 'confirmed' && (entry.certainty === 'likely' || entry.date_mode !== 'unknown');
   return '<div class="entry-meta">' +
-    (date ? '<span class="' + (group === 'overdue' ? 'overdue' : approximate ? 'approx' : '') + '">' + icon('calendar') +
-      esc((approximate ? 'Około ' : detail && entry.actionable && entry.due_start ? 'Termin ' : '') + date) + '</span>' : '') +
-    (entry.event_on ? '<span>' + icon('clock') + ' ' + esc((entry.actionable ? 'Wydarzenie ' : '') +
+    (date && !redundantDay ? '<span class="' + (group === 'overdue' ? 'overdue' : approximate ? 'approx' : '') + '">' + icon('calendar') +
+      esc((approximate ? 'Około ' : detail && entry.due_start ? 'Termin ' : '') + date) + '</span>' : '') +
+    (entry.event_on ? '<span>' + icon('clock') + ' ' + esc((canComplete(entry) ? 'Wydarzenie ' : '') +
       fullDate(entry.event_on) + (entry.event_time ? ' · ' + entry.event_time.slice(0,5) : '')) + '</span>' : '') +
-    (entry.certainty !== 'confirmed' ? '<span class="approx">' + esc(CONFIDENCE[entry.certainty]) + '</span>' : '') +
+    (showConfidence ? '<span class="approx">' + esc(CONFIDENCE[entry.certainty]) + '</span>' : '') +
     (entry.status === 'cancelled' ? '<span class="cancelled">Odwołany</span>' : '') +
     (entry.deleted ? '<span class="cancelled">W koszu</span>' : '') +
     (done ? '<span>Zrobione u mnie</span>' : '') +
@@ -215,7 +240,7 @@ export function contentOf(entry, action = 'asset', done = null) {
     '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(text) + '</a>' + esc(tail) :
     esc(text) + esc(tail)).join('') + '</p>' : '';
   const link = safeLink(entry.url);
-  const stages = done && entry.checkpoints?.length ? '<ul class="checkpoint-list">' + entry.checkpoints.map((text) => {
+  const stages = done && canComplete(entry) && !entry.deleted && entry.checkpoints?.length ? '<ul class="checkpoint-list">' + entry.checkpoints.map((text) => {
     const key = entry.id + ':stage:' + text;
     return '<li><label class="check-line"><input type="checkbox" data-done="' + esc(key) +
       '" data-key="done-' + esc(key) + '"' + (done.has(key) ? ' checked' : '') + '><span>' + esc(text) +
@@ -230,29 +255,33 @@ export function contentOf(entry, action = 'asset', done = null) {
 
 function doneButton(entry, done) {
   return '<label class="done-box"><span class="sr-only">Zrobione u mnie · ' + esc(entry.title) + '</span>' +
-    '<input type="checkbox" data-done="' + esc(entry.id) + '" data-key="done-' + esc(entry.id) + '"' + (done ? ' checked' : '') + '></label>';
+    '<input type="checkbox" data-done="' + esc(entry.id) + '" data-key="done-' + esc(entry.id) + '"' + (done ? ' checked' : '') +
+    '><span class="done-glyph" aria-hidden="true">' + icon('check') + '</span></label>';
 }
 
 function card(state, entry, group) {
-  const done = state.done.has(entry.id);
-  const check = entry.actionable && entry.status !== 'cancelled' && !entry.deleted;
-  const expandable = entry.description || entry.attachments.length || entry.checkpoints?.length || entry.url;
-  return '<article class="entry-card" data-card="' + esc(entry.id) + '" data-done="' + done + '"><div class="entry-core' +
-    (check ? '' : ' no-check') + '">' + (check ? doneButton(entry, done) : '') + '<div class="entry-copy"><p class="subject-line">' +
+  const check = canComplete(entry) && entry.status !== 'cancelled' && !entry.deleted;
+  const done = check && state.done.has(entry.id);
+  const note = entry.description?.trim().replace(/\s+/g,' ');
+  const meta = entryMeta(entry, done, group);
+  const footer = !entry.deleted && !entry.pending ? '<footer class="entry-footer">' + votes(entry,state.voting.has(entry.id)) + discussionLink(state,entry) +
+    (entry.attachments.length ? '<span class="file-count" title="Załączniki">' + icon('paperclip') + entry.attachments.length +
+      '<span class="sr-only"> · załączniki</span></span>' : '') + '</footer>' : '';
+  return '<article class="entry-card" data-card="' + esc(entry.id) + '" data-done="' + done + '">' +
+    (check ? doneButton(entry, done) : '<span class="entry-glyph' + (isAssessment(entry.kind) ? ' assessment' : '') +
+      '" aria-hidden="true">' + icon(isAssessment(entry.kind) ? 'calendar' : 'notes') + '</span>') +
+    '<div class="entry-core"><div class="entry-copy"><p class="subject-line">' +
     esc(cap(entry.subject) || entry.legacy_subject || 'Starszy wpis') + (entry.kind === 'other' ? '' :
-      ' <span class="kind">· ' + esc(ACTIVITY[entry.kind]) + '</span>') + '</p><h3 class="entry-title">' +
-    entryAnchor(state, entry) + '</h3>' + entryMeta(entry, done, group) + '</div></div>' +
-    button('', {action:'entry-menu', id:entry.id, glyph:'more', style:'icon-button', key:'menu-' + entry.id,
-      label:'Opcje wpisu ' + entry.title, extra:' aria-haspopup="dialog"'}) +
-    (expandable ? '<details class="card-detail"' + (state.expanded.has(entry.id) ? ' open' : '') +
-      ' data-expand="' + esc(entry.id) + '"><summary data-key="expand-' + esc(entry.id) + '">' + icon('down') +
-      (entry.attachments.length ? 'Szczegóły i załączniki (' + entry.attachments.length + ')' : 'Szczegóły') + '</summary>' +
-      contentOf(entry,'asset',state.done) + '</details>' : '') + '</article>';
+      ' <span class="kind' + (isAssessment(entry.kind) ? ' assessment' : '') + '">· ' + esc(ACTIVITY[entry.kind]) + '</span>') +
+    '</p><h3 class="entry-title">' + entryAnchor(state, entry) + '</h3>' + meta +
+    (note ? '<p class="entry-snippet">' + esc(note) + '</p>' : '') + footer + '</div></div>' +
+    button('', {action:'entry-menu', id:entry.id, glyph:'more', style:'icon-button entry-menu', key:'menu-' + entry.id,
+      label:'Opcje wpisu ' + entry.title, extra:' aria-haspopup="dialog"'}) + '</article>';
 }
 
 function section(state, title, list, group, sub = '') {
   if (!list.length) return '';
-  const open = list.filter((entry) => entry.actionable && entry.status !== 'cancelled' && !entry.deleted && !state.done.has(entry.id)).length;
+  const open = list.filter((entry) => canComplete(entry) && entry.status !== 'cancelled' && !entry.deleted && !state.done.has(entry.id)).length;
   return '<section class="entry-group"' + data('group', group) + '><div class="group-head"><h2>' + esc(title) +
     (sub ? '<small>' + esc(sub) + '</small>' : '') + '</h2><span class="group-count">' +
     (open ? open + ' do zrobienia' : list.length + ' ' + countLabel(list.length)) + '</span></div><div class="entry-list">' +
@@ -278,11 +307,11 @@ function loadMore(state) {
 function list(state) {
   const day = today();
   const {route, filter} = state;
-  const visible = state.rows.filter((entry) => (!filter.hideDone || !state.done.has(entry.id)) &&
+  const visible = state.rows.filter((entry) => (!filter.hideDone || !canComplete(entry) || !state.done.has(entry.id)) &&
     (route.view !== 'home' || scopeMatches(entry, filter.scope, day)));
   if (route.view === 'archive') {
     const tab = route.tab === 'deleted' ? 'deleted' : 'archive';
-    const text = tab === 'deleted' ? 'Opiekun może trwale usunąć wpisy z kosza w opcjach wpisu.' :
+    const text = tab === 'deleted' ? 'Wpis możesz przywrócić z jego menu.' :
       'Minione terminy, wydarzenia i odwołane wpisy.';
     return '<p class="result-note">' + text + '</p>' + (visible.length ?
       section(state, tab === 'deleted' ? 'W koszu' : 'Minione', visible) : fallback(tab)) + loadMore(state);
@@ -297,14 +326,14 @@ function list(state) {
   if (route.view === 'subject') {
     return '<p class="result-note"><a href="' + esc(routeLink(state.board.id,{view:'subjects'})) +
       '" data-go="subjects">Wszystkie przedmioty</a></p>' +
-      (visible.length ? section(state, 'Wpisy przedmiotu', visible) : fallback('home', editRole(state.board.role) ? add() : '')) + loadMore(state);
+      (visible.length ? section(state, 'Wpisy przedmiotu', visible) : fallback('home', add())) + loadMore(state);
   }
   if (!visible.length) {
     const filtered = filter.subject || filter.kind || filter.certainty || filter.from || filter.hideDone;
     return fallback(filtered ? 'filtered' : EMPTY[filter.scope] ? filter.scope : 'home', filtered
       ? button('Wyczyść filtry', {action:'clear-filters', style:'text-button'})
       : filter.scope !== 'all' ? button('Wszystkie zadania', {action:'scope', value:'all'})
-        : editRole(state.board.role) ? add() : '') + loadMore(state);
+        : add()) + loadMore(state);
   }
   return arrange(visible, day, state.done).map(([group, entries]) =>
     section(state, GROUP_LABEL[group], entries, group, group === 'today' ? shortDate(day) :
@@ -319,7 +348,7 @@ function calendar(state) {
   const rows = state.rows.filter((entry) => !entry.deleted);
   const gridDays = monthGrid(month);
   const pretty = (date) => state.dateMore ? dayLabel(date) + ' (część wpisów)' : dayLabel(date);
-  const range = (d) => rows.filter((entry) => entry.date_mode === 'week' && dateMatches(entry,d) && entry.event_on !== d);
+  const range = (d) => rows.filter((entry) => isDateRange(entry.date_mode) && entry.due_start<=d && entry.due_end>=d && entry.event_on!==d);
   const exact = (d) => rows.filter((entry) => entry.event_on === d || (entry.date_mode === 'exact' && entry.due_start === d));
   let header;
   if (isAgenda) {
@@ -331,10 +360,10 @@ function calendar(state) {
       '</div>';
     const agendaRows = Array.from({length:7}, (_, i) => shift(week,i)).map((date) =>
       section(state, pretty(date), exact(date), date === day ? 'today' : undefined)).join('');
-    const approximate = rows.filter((entry) => entry.date_mode === 'week' && dateMatches(entry, week, shift(week,6)));
+    const ranges = rows.filter((entry) => isDateRange(entry.date_mode) && entry.due_start<=shift(week,6) && entry.due_end>=week);
     return '<div class="calendar-card">' + header + '</div>' + agendaRows +
-      section(state, 'Terminy orientacyjne w tym tygodniu', approximate) +
-      (!agendaRows && !approximate.length ? fallback('day') : '') + loadMore(state);
+      section(state, 'Zakresy dat w tym tygodniu', ranges) +
+      (!agendaRows && !ranges.length ? fallback('day') : '') + loadMore(state);
   }
   header = '<div class="calendar-bar">' +
     button('', {action:'calendar-shift', value:'-1', glyph:'left', style:'icon-button', label:'Poprzedni miesiąc', key:'calendar-prev'}) +
@@ -343,22 +372,22 @@ function calendar(state) {
   const weekdays = WEEK_SHORT.map((name,i) => '<span class="weekday" aria-label="' + WEEKDAYS[i] + '">' + name + '</span>').join('');
   const cell = (dateValue) => {
     const count = exact(dateValue).length;
-    const approx = range(dateValue).length;
-    const text = dayLabel(dateValue) + ', ' + count + ' ' + countLabel(count) + (approx ? ', ' + approx + ' z terminem orientacyjnym' : '');
+    const spans = range(dateValue).length;
+    const text = dayLabel(dateValue) + ', ' + count + ' ' + countLabel(count) + (spans ? ', ' + spans + ' z zakresem dat' : '');
     return '<button type="button" class="calendar-day' + (dateValue.slice(0,7) !== month ? ' outside' : '') +
       '" data-action="pick-date" data-value="' + dateValue + '" data-key="day-' + dateValue +
       '" tabindex="' + (dateValue === date ? '0' : '-1') + '" aria-pressed="' + (dateValue === date) +
       '"' + (dateValue === day ? ' aria-current="date"' : '') + control(text) + '><span>' + Number(dateValue.slice(8)) + '</span>' +
       (count ? '<span class="calendar-amount" aria-hidden="true">' + count + '</span>' : '') +
-      (approx ? '<span class="calendar-range" aria-hidden="true">≈ ' + approx + '</span>' : '') + '</button>';
+      (spans ? '<span class="calendar-range" aria-hidden="true">↔ ' + spans + '</span>' : '') + '</button>';
   };
   const actions = '<div class="actions">' +
-    (editRole(state.board.role) ? button('Dodaj na ten dzień', {action:'add', glyph:'plus', style:'text-button', value:date}) : '') +
+    button('Dodaj na ten dzień', {action:'add', glyph:'plus', style:'text-button', value:date}) +
     button('', {action:'copy-day', value:date, glyph:'link', style:'icon-button', label:'Skopiuj odnośnik do dnia'}) + '</div>';
   return '<div class="calendar-card">' + header + '<div class="calendar-grid">' + weekdays + gridDays.map(cell).join('') +
-    '</div><p class="calendar-legend">Liczba oznacza wpisy z datą. Znak ≈ oznacza terminy orientacyjne.</p></div>' +
+    '</div><p class="calendar-legend">↔ Wpisy z zakresem dat</p></div>' +
     '<div class="tool-line">' + actions + '</div>' + section(state, pretty(date), exact(date), date === day ? 'today' : undefined) +
-    section(state, 'Orientacyjnie w tym dniu', range(date)) +
+    section(state, 'Zakresy obejmujące ten dzień', range(date)) +
     (!exact(date).length && !range(date).length ? fallback('day') : '') + loadMore(state);
 }
 
@@ -381,57 +410,56 @@ function activity(state) {
     '<div class="tool-line digest">' + button('Podsumowanie ostatnich 7 dni', {action:'digest', glyph:'history'}) + '</div>' +
     '<ol class="activity-list">' + state.changes.map((row) => '<li><div><strong>' +
       entryAnchor(state,{id:row.assignment_id,title:row.title}) + '</strong><small>' +
-      esc([cap(row.subject), dateStamp(row.changed_at), row.actor].filter(Boolean).join(' · ')) +
+      esc([cap(row.subject), dateStamp(row.changed_at)].filter(Boolean).join(' · ')) +
       '</small></div><span class="muted">' + esc(CHANGE[row.code] || 'Zmieniono') + '</span></li>').join('') + '</ol>' +
     loadMore(state) : fallback('changes');
 }
 
-function schedule(state) {
-  return '<div class="tool-line">' + button('Eksportuj plan', {action:'schedule-export', glyph:'download'}) + '</div>' +
-    (state.schedule.length ? WEEKDAYS.map((day, i) => {
-      const slots = state.schedule.filter((slot) => slot.weekday === i + 1).sort((a,b) => a.start_time.localeCompare(b.start_time));
-      if (!slots.length) return '';
-      return '<section class="entry-group"><div class="group-head"><h2>' + day + '</h2></div><ul class="schedule-list">' +
-        slots.map((slot) => '<li><strong>' + esc(slot.start_time.slice(0,5) + ' – ' + slot.end_time.slice(0,5)) +
-          '</strong><div><span>' + esc(cap(slot.subject)) + '</span>' +
-          (slot.place ? '<small>' + esc(slot.place) + '</small>' : '') + '</div>' +
-          (editRole(state.board.role) ? button('', {action:'slot', id:slot.id, glyph:'edit', style:'icon-button',
-            label:'Edytuj lekcję ' + cap(slot.subject)}) : '') + '</li>').join('') + '</ul></section>';
-    }).join('') : fallback('schedule'));
-}
-
 function detail(state) {
   const entry = state.entry;
-  if (!entry) return empty('Wpis jest niedostępny', 'Sprawdź odnośnik lub otwórz go w odpowiedniej klasie.');
-  const done = state.done.has(entry.id);
-  return '<article class="entry-detail-page"><h2>' + esc(ACTIVITY[entry.kind]) + '</h2>' + entryMeta(entry,done,undefined,true) +
+  if (!entry) return empty('Wpis jest niedostępny', 'Sprawdź odnośnik do wpisu.');
+  const check = canComplete(entry) && !entry.deleted && entry.status !== 'cancelled';
+  const done = check && state.done.has(entry.id);
+  return '<article class="entry-detail-page" aria-labelledby="page-title">' + entryMeta(entry,false,undefined,true) +
     contentOf(entry,'asset',state.done) +
     (entry.legacy_subject && entry.subject && fold(entry.legacy_subject) !== fold(entry.subject) ?
       '<p class="muted">Dawny przedmiot: ' + esc(entry.legacy_subject) + '</p>' : '') +
-    (entry.actionable && !entry.deleted && entry.status !== 'cancelled' ? '<div class="actions">' + doneButton(entry,done) +
+    (check ? '<div class="actions entry-completion">' + doneButton(entry,done) +
       '<span>Zrobione u mnie</span></div>' : '') +
-    '<p class="muted"><small>' + esc(['Zmieniono ' + dateStamp(entry.updated_at), entry.actor].filter(Boolean).join(' · ')) + '</small></p>' +
-    '<div class="actions">' + button('Skopiuj odnośnik',{action:'copy-entry',id:entry.id,glyph:'link'}) +
-    (validDay(entry.due_start) || validDay(entry.event_on) ? button('Do kalendarza',{action:'export-entry',id:entry.id,glyph:'download'}) : '') +
-    '</div></article>';
+    '<div class="actions detail-actions">' + (!entry.deleted && !entry.pending ? votes(entry,state.voting.has(entry.id)) : '') +
+    '<div class="actions detail-tools">' +
+    button('',{action:'copy-entry',id:entry.id,glyph:'link',style:'icon-button',label:'Skopiuj odnośnik do wpisu',
+      extra:' title="Kopiuj odnośnik"'}) +
+    (validDay(entry.due_start) || validDay(entry.event_on) ? button('',{action:'export-entry',id:entry.id,glyph:'download',
+      style:'icon-button',label:'Dodaj do kalendarza',extra:' title="Do kalendarza"'}) : '') + '</div></div></article>';
 }
 
 export function results(state) {
-  if (!state.board) {
-    return empty('Otwórz plan swojej klasy', 'Użyj zaproszenia od opiekuna lub wypróbuj przykładową klasę.',
-      '<div class="actions">' + button('Wybierz klasę',{action:'classes',style:'primary'}) +
-      button('Wypróbuj demo',{action:'switch-board',value:'demo'}) + '</div>');
-  }
-  if (!state.loaded) return state.error ?
-    empty('Plan jest chwilowo niedostępny', 'Zapisane wcześniej widoki wrócą, gdy będą dostępne na tym urządzeniu.',
-      button('Spróbuj ponownie',{action:'reload',glyph:'refresh'})) :
+  if (!state.board || !state.loaded) return state.error ?
+    empty('Tablica jest niedostępna', 'Sprawdź połączenie lub otwórz tryb demonstracyjny.',
+      '<div class="actions">' + button('Spróbuj ponownie',{action:'reload',glyph:'refresh'}) +
+      '<a class="quiet" href="' + esc(routeLink('demo',{view:'home'})) + '">Otwórz demo</a></div>') :
     '<p class="initial-loading" role="status">Wczytywanie planu…</p>';
   switch (state.route.view) {
     case 'calendar': case 'agenda': return calendar(state);
     case 'subjects': return subjectTiles(state);
     case 'changes': return activity(state);
-    case 'schedule': return schedule(state);
     case 'entry': return detail(state);
     default: return list(state);
   }
+}
+
+export function commentList(thread) {
+  const comments = thread.rows;
+  if (!comments.length) {
+    if (thread.loading) return '<p class="comment-empty" role="status">Wczytywanie komentarzy…</p>';
+    if (thread.error) return '<p class="comment-empty">' + esc(thread.error) + '</p>';
+    return '<p class="comment-empty">Brak komentarzy.</p>';
+  }
+  return '<ul class="comment-list">' + comments.map((comment) =>
+    '<li><div class="comment-head"><strong>Anonim</strong><time datetime="' + esc(comment.created_at) + '">' + esc(dateStamp(comment.created_at)) +
+    '</time>' + button('', {action:'remove-comment',id:comment.id,glyph:'trash',style:'icon-button comment-delete',
+      key:'remove-comment-' + comment.id,label:'Usuń komentarz z ' + dateStamp(comment.created_at)}) + '</div><p>' + esc(comment.body) +
+    '</p></li>').join('') + '</ul>' + (thread.more ? '<div class="list-end">' +
+    button('Pokaż starsze komentarze',{action:'comments-more',key:'comments-more'}) + '</div>' : '');
 }
